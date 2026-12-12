@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=spider
+GenericName=Web Browser
+Comment=Keyboard-driven web browser
+Exec=spider %U
+Icon=spider
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=spider
+Actions=new-private;
+
+[Desktop Action new-private]
+Name=New private tab
+Exec=spider --private
