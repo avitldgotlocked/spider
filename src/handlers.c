@@ -1,5 +1,7 @@
 #include "spider.h"
 
+#include "include/capi/cef_context_menu_handler_capi.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,6 +282,119 @@ on_download_updated(cef_download_handler_t *self, cef_browser_t *browser,
   (void)self;
   (void)browser;
   spider_download_update(download_item, callback);
+}
+
+static int g_devtools_open = 0;
+static cef_client_t g_devtools_client;
+static cef_life_span_handler_t g_devtools_life;
+
+static void CEF_CALLBACK static_add_ref(cef_base_ref_counted_t *base) {
+  (void)base;
+}
+
+static int CEF_CALLBACK static_release(cef_base_ref_counted_t *base) {
+  (void)base;
+  return 0;
+}
+
+static int CEF_CALLBACK static_has_one_ref(cef_base_ref_counted_t *base) {
+  (void)base;
+  return 0;
+}
+
+static int CEF_CALLBACK static_has_at_least_one_ref(cef_base_ref_counted_t *base) {
+  (void)base;
+  return 1;
+}
+
+static void CEF_CALLBACK devtools_after_created(cef_life_span_handler_t *self,
+                                                cef_browser_t *browser) {
+  (void)self;
+  (void)browser;
+  g_devtools_open++;
+}
+
+static void CEF_CALLBACK devtools_before_close(cef_life_span_handler_t *self,
+                                               cef_browser_t *browser) {
+  (void)self;
+  (void)browser;
+  if (g_devtools_open > 0) {
+    g_devtools_open--;
+  }
+  spider_note_tab_closed();
+}
+
+static cef_life_span_handler_t *CEF_CALLBACK devtools_life_span(cef_client_t *self) {
+  (void)self;
+  return &g_devtools_life;
+}
+
+cef_client_t *spider_devtools_client(void) {
+  static int ready = 0;
+  if (!ready) {
+    ready = 1;
+    init_base(&g_devtools_client.base, sizeof(cef_client_t), static_add_ref, static_release,
+              static_has_one_ref, static_has_at_least_one_ref);
+    init_base(&g_devtools_life.base, sizeof(cef_life_span_handler_t), static_add_ref,
+              static_release, static_has_one_ref, static_has_at_least_one_ref);
+    g_devtools_life.on_after_created = devtools_after_created;
+    g_devtools_life.on_before_close = devtools_before_close;
+    g_devtools_client.get_life_span_handler = devtools_life_span;
+  }
+  return &g_devtools_client;
+}
+
+typedef struct {
+  cef_context_menu_handler_t handler;
+  atomic_int refs;
+} spider_menu_handler_t;
+
+static spider_menu_handler_t g_menu_handler;
+
+static void CEF_CALLBACK menu_add_ref(cef_base_ref_counted_t *base) {
+  (void)base;
+  atomic_fetch_add(&g_menu_handler.refs, 1);
+}
+
+static int CEF_CALLBACK menu_release(cef_base_ref_counted_t *base) {
+  (void)base;
+  return atomic_fetch_sub(&g_menu_handler.refs, 1) == 1;
+}
+
+static int CEF_CALLBACK menu_has_one_ref(cef_base_ref_counted_t *base) {
+  (void)base;
+  return atomic_load(&g_menu_handler.refs) == 1;
+}
+
+static int CEF_CALLBACK menu_has_at_least_one_ref(cef_base_ref_counted_t *base) {
+  (void)base;
+  return atomic_load(&g_menu_handler.refs) >= 1;
+}
+
+static int CEF_CALLBACK run_context_menu(cef_context_menu_handler_t *self, cef_browser_t *browser,
+                                         cef_frame_t *frame, cef_context_menu_params_t *params,
+                                         cef_menu_model_t *model,
+                                         cef_run_context_menu_callback_t *callback) {
+  (void)self;
+  (void)frame;
+  if (!params || !callback) {
+    return 0;
+  }
+  return spider_menu_open(spider_tab_for_browser(browser), params, model, callback);
+}
+
+static cef_context_menu_handler_t *CEF_CALLBACK get_context_menu_handler(cef_client_t *self) {
+  (void)self;
+  static int ready = 0;
+  if (!ready) {
+    ready = 1;
+    atomic_store(&g_menu_handler.refs, 1);
+    init_base(&g_menu_handler.handler.base, sizeof(cef_context_menu_handler_t), menu_add_ref,
+              menu_release, menu_has_one_ref, menu_has_at_least_one_ref);
+    g_menu_handler.handler.run_context_menu = run_context_menu;
+  }
+  atomic_fetch_add(&g_menu_handler.refs, 1);
+  return &g_menu_handler.handler;
 }
 
 static void ensure_download_handler(void) {
@@ -952,6 +1067,7 @@ spider_client_t *spider_client_create(void) {
   client->client.get_load_handler = get_load_handler;
   client->client.get_keyboard_handler = get_keyboard_handler;
   client->client.get_download_handler = get_download_handler;
+  client->client.get_context_menu_handler = get_context_menu_handler;
   client->client.get_permission_handler = get_permission_handler;
   client->client.get_request_handler = get_request_handler;
   client->client.get_render_handler = get_render_handler;
@@ -1309,7 +1425,8 @@ void spider_request_quit(void) {
   spider_session_freeze();
   spider_flush_cookies();
   g_quitting = 1;
-  if (spider_tab_count() == 0) {
+  spider_tabs_close_devtools();
+  if (spider_tab_count() == 0 && g_devtools_open == 0) {
     spider_ui_quit();
     return;
   }
@@ -1317,7 +1434,7 @@ void spider_request_quit(void) {
 }
 
 void spider_note_tab_closed(void) {
-  if (spider_tab_count() == 0) {
+  if (spider_tab_count() == 0 && g_devtools_open == 0) {
     g_quitting = 1;
     spider_ui_quit();
   }

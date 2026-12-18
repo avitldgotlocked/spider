@@ -1285,6 +1285,43 @@ void spider_ui_entry_insert(uint32_t codepoint) {
   spider_prompt_changed();
 }
 
+void spider_ui_entry_paste(const char *text) {
+  if (!text || !text[0]) {
+    return;
+  }
+  char *flat = g_strdup(text);
+  for (char *p = flat; *p; p++) {
+    if (*p == '\n' || *p == '\r' || *p == '\t') {
+      *p = ' ';
+    }
+  }
+  char *trimmed = g_strstrip(flat);
+  size_t used = strlen(g_ui.entry);
+  size_t room = sizeof(g_ui.entry) - 1 - used;
+  size_t length = strlen(trimmed);
+  if (length > room) {
+    const char *end = trimmed + room;
+    while (end > trimmed && ((unsigned char)*end & 0xC0) == 0x80) {
+      end--;
+    }
+    length = (size_t)(end - trimmed);
+  }
+  if (length > 0) {
+    memmove(g_ui.entry + g_ui.entry_pos + length, g_ui.entry + g_ui.entry_pos,
+            used - (size_t)g_ui.entry_pos + 1);
+    memcpy(g_ui.entry + g_ui.entry_pos, trimmed, length);
+    g_ui.entry_pos += (int)length;
+    spider_prompt_changed();
+  }
+  g_free(flat);
+}
+
+void spider_ui_entry_paste_clipboard(void) {
+  char *text = SDL_HasClipboardText() ? SDL_GetClipboardText() : NULL;
+  spider_ui_entry_paste(text);
+  SDL_free(text);
+}
+
 void spider_ui_entry_backspace(void) {
   if (g_ui.entry_pos <= 0) {
     return;
@@ -1321,6 +1358,18 @@ void spider_ui_entry_move(int delta) {
          ((unsigned char)g_ui.entry[g_ui.entry_pos] & 0xC0) == 0x80) {
     g_ui.entry_pos++;
   }
+}
+
+void spider_ui_entry_jump(int to_end) {
+  g_ui.entry_pos = to_end ? (int)strlen(g_ui.entry) : 0;
+}
+
+void spider_ui_entry_delete(void) {
+  if (g_ui.entry[g_ui.entry_pos] == '\0') {
+    return;
+  }
+  spider_ui_entry_move(1);
+  spider_ui_entry_backspace();
 }
 
 void spider_ui_confirm(const char *kind, const char *text) {
@@ -1394,6 +1443,9 @@ void spider_ui_remove_tab(spider_client_t *client) {
 }
 
 void spider_ui_select_tab(spider_client_t *client) {
+  if (spider_menu_is_open()) {
+    spider_menu_close();
+  }
   int count = spider_tab_count();
   for (int i = 0; i < count; i++) {
     spider_client_t *tab = spider_tab_at(i);
@@ -1826,6 +1878,117 @@ static void paint_permission(const spider_layout_t *layout) {
   draw_text(g_perm_allow.x + 28, g_perm_allow.y + 6, "y", "colors.panel.fg");
 }
 
+static int g_menu_x = 0;
+static int g_menu_y = 0;
+static int g_menu_pressed = -1;
+static SDL_Rect g_menu_box;
+static GArray *g_menu_rects = NULL;
+
+void spider_ui_menu_show(int dip_x, int dip_y) {
+  spider_layout_t layout;
+  current_layout(&layout);
+  g_menu_x = scaled(dip_x);
+  g_menu_y = layout.page_y + scaled(dip_y);
+  g_menu_pressed = -1;
+  if (g_menu_rects) {
+    g_array_set_size(g_menu_rects, 0);
+  }
+  spider_ui_refresh();
+}
+
+static int menu_item_at(int x, int y) {
+  if (!spider_menu_is_open() || !g_menu_rects) {
+    return -1;
+  }
+  for (guint i = 0; i < g_menu_rects->len; i++) {
+    SDL_Rect r = g_array_index(g_menu_rects, SDL_Rect, i);
+    if (r.w > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static int in_menu_box(int x, int y) {
+  return x >= g_menu_box.x && x < g_menu_box.x + g_menu_box.w && y >= g_menu_box.y &&
+         y < g_menu_box.y + g_menu_box.h;
+}
+
+static void paint_menu(const spider_layout_t *layout) {
+  GPtrArray *items = spider_menu_items();
+  if (!items) {
+    return;
+  }
+  use_font(FONT_PANEL);
+  int pad = scaled(12);
+  int edge = scaled(4);
+  int row = (g_font ? TTF_FontHeight(g_font) : 15) + scaled(8);
+  int sep_h = scaled(9);
+  int w = scaled(190);
+  int h = edge * 2;
+  for (guint i = 0; i < items->len; i++) {
+    spider_menu_item_t *item = g_ptr_array_index(items, i);
+    if (item->action == SPIDER_MENU_SEPARATOR) {
+      h += sep_h;
+    } else {
+      h += row;
+      int tw = text_width(item->label) + pad * 2;
+      if (tw > w) {
+        w = tw;
+      }
+    }
+  }
+  if (w > layout->width - 2) {
+    w = layout->width - 2;
+  }
+  int x = g_menu_x;
+  int y = g_menu_y;
+  if (x + w > layout->width) {
+    x = layout->width - w - 1;
+  }
+  if (y + h > layout->status_y) {
+    y = g_menu_y - h;
+  }
+  if (y < 0) {
+    y = 0;
+  }
+  if (x < 0) {
+    x = 0;
+  }
+  g_menu_box = (SDL_Rect){x, y, w, h};
+  if (!g_menu_rects) {
+    g_menu_rects = g_array_new(FALSE, TRUE, sizeof(SDL_Rect));
+  }
+  g_array_set_size(g_menu_rects, items->len);
+  theme_fill(x + scaled(3), y + scaled(3), w, h, "colors.page.bg");
+  theme_fill(x, y, w, h, "colors.menu.bg");
+  theme_draw_color("colors.menu.border");
+  SDL_RenderDrawRect(g_ui.renderer, &g_menu_box);
+  int selected = spider_menu_selected();
+  int cy = y + edge;
+  for (guint i = 0; i < items->len; i++) {
+    spider_menu_item_t *item = g_ptr_array_index(items, i);
+    SDL_Rect *r = &g_array_index(g_menu_rects, SDL_Rect, i);
+    if (item->action == SPIDER_MENU_SEPARATOR) {
+      *r = (SDL_Rect){0, 0, 0, 0};
+      theme_fill(x + pad / 2, cy + sep_h / 2, w - pad, 1, "colors.menu.separator");
+      cy += sep_h;
+      continue;
+    }
+    *r = (SDL_Rect){x, cy, w, row};
+    int highlighted = (int)i == selected && item->enabled;
+    if (highlighted) {
+      theme_fill(x + 1, cy, w - 2, row, "colors.menu.selected.bg");
+    }
+    const char *color = !item->enabled ? "colors.menu.disabled"
+                        : highlighted  ? "colors.menu.selected.fg"
+                                       : "colors.menu.fg";
+    draw_text_rgba(x + pad, text_y(cy, row), w - pad * 2, item->label,
+                   spider_setting_color(color));
+    cy += row;
+  }
+}
+
 static void paint(void) {
   if (!g_ui.renderer) {
     return;
@@ -1851,6 +2014,7 @@ static void paint(void) {
   paint_panel(&layout);
   paint_status(&layout);
   paint_permission(&layout);
+  paint_menu(&layout);
   SDL_RenderPresent(g_ui.renderer);
 }
 
@@ -1892,6 +2056,13 @@ static void handle_key(const SDL_KeyboardEvent *key) {
 static void handle_mouse_motion(int x, int y) {
   spider_layout_t layout;
   current_layout(&layout);
+  if (spider_menu_is_open()) {
+    int index = menu_item_at(x, y);
+    if (index >= 0 || !in_menu_box(x, y)) {
+      spider_menu_select(index);
+    }
+    return;
+  }
   g_ui.hover_tab = -1;
   if (y >= layout.tab_y && y < layout.tab_y + layout.tab_h) {
     g_ui.hover_tab = spider_ui_tab_at_x(x, layout.width);
@@ -1918,6 +2089,16 @@ static void handle_mouse_motion(int x, int y) {
 static void handle_mouse_down(int x, int y, int button) {
   spider_layout_t layout;
   current_layout(&layout);
+  if (spider_menu_is_open()) {
+    if (in_menu_box(x, y)) {
+      g_menu_pressed = menu_item_at(x, y);
+      return;
+    }
+    spider_menu_close();
+    if (button != SDL_BUTTON_RIGHT) {
+      return;
+    }
+  }
   if (g_perm_open) {
     if (in_rect(x, y, g_perm_allow)) {
       permission_finish(1);
@@ -1958,6 +2139,14 @@ static void handle_mouse_down(int x, int y, int button) {
 static void handle_mouse_up(int x, int y, int button) {
   spider_layout_t layout;
   current_layout(&layout);
+  if (spider_menu_is_open() && in_menu_box(x, y)) {
+    int index = menu_item_at(x, y);
+    int pressed = g_menu_pressed;
+    g_menu_pressed = -1;
+    if (index >= 0 && index == pressed) {
+      spider_menu_activate(index);
+    }
+  }
   if (button == SDL_BUTTON_LEFT) {
     g_mouse_mod &= ~EVENTFLAG_LEFT_MOUSE_BUTTON;
   } else if (button == SDL_BUTTON_MIDDLE) {
@@ -1970,9 +2159,19 @@ static void handle_mouse_up(int x, int y, int button) {
   }
 }
 
+void spider_ui_debug_click(int x, int y, int right) {
+  int button = right ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+  handle_mouse_motion(x, y);
+  handle_mouse_down(x, y, button);
+  handle_mouse_up(x, y, button);
+}
+
 static void handle_wheel(int x, int y, int dx, int dy) {
   spider_layout_t layout;
   current_layout(&layout);
+  if (spider_menu_is_open()) {
+    spider_menu_close();
+  }
   if (g_ui.panel_open && y >= layout.panel_y && y < layout.panel_y + layout.panel_h) {
     spider_ui_panel_scroll(dy > 0 ? -1 : 1);
     return;

@@ -135,46 +135,29 @@ void spider_tab_only(spider_client_t *keep) {
   g_free(copy);
 }
 
-void spider_tab_devtools(spider_client_t *client) {
+void spider_tab_devtools(spider_client_t *client, int toggle, int x, int y) {
   if (!client || !client->browser) {
     return;
   }
   cef_browser_host_t *host = client->browser->get_host(client->browser);
-  if (!host || !host->show_dev_tools) {
-    if (host) {
-      host->base.release(&host->base);
-    }
+  if (!host) {
     return;
   }
-  spider_client_t *tools = spider_client_create();
-  tools->url = strdup("devtools://");
-  tools->title = strdup("DevTools");
-  int index = spider_tab_index(client) + 1;
-  g_tabs = realloc(g_tabs, (size_t)(g_count + 1) * sizeof(*g_tabs));
-  memmove(&g_tabs[index + 1], &g_tabs[index], (size_t)(g_count - index) * sizeof(*g_tabs));
-  g_tabs[index] = tools;
-  g_count++;
-  spider_ui_add_tab(tools);
-  g_active = index;
-  int x = 0;
-  int y = 0;
-  int w = 800;
-  int h = 600;
-  spider_ui_page_rect(&x, &y, &w, &h);
+  if (toggle && host->has_dev_tools(host)) {
+    host->close_dev_tools(host);
+    host->base.release(&host->base);
+    return;
+  }
   cef_window_info_t info = {0};
   info.size = sizeof(info);
-  info.parent_window = (cef_window_handle_t)spider_ui_native_window();
-  info.bounds.width = w > 0 ? w : 800;
-  info.bounds.height = h > 0 ? h : 600;
-  info.windowless_rendering_enabled = 1;
-  info.shared_texture_enabled = spider_gpu_ready();
-  info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+  info.bounds.width = 1000;
+  info.bounds.height = 700;
   cef_browser_settings_t settings = {0};
   settings.size = sizeof(settings);
-  settings.background_color = 0xFF000000;
-  host->show_dev_tools(host, &info, &tools->client, &settings, NULL);
+  cef_point_t at = {x, y};
+  host->show_dev_tools(host, &info, spider_devtools_client(), &settings,
+                       x >= 0 && y >= 0 ? &at : NULL);
   host->base.release(&host->base);
-  spider_ui_select_tab(tools);
 }
 
 void spider_tab_set_url(spider_client_t *client, const char *url) {
@@ -406,6 +389,7 @@ void spider_tab_on_closed(spider_client_t *client) {
   if (index >= 0) {
     spider_lua_emit("tab_closed", client, client->url, NULL);
     spider_lua_tab_closed(client);
+    spider_menu_tab_closed(client);
     if (client->is_private) {
       private_tab_gone();
     }
@@ -484,6 +468,22 @@ void spider_tab_close_forced(spider_client_t *client) {
   g_force_close = 1;
   spider_tab_close(client);
   g_force_close = 0;
+}
+
+void spider_tabs_close_devtools(void) {
+  for (int i = 0; i < g_count; i++) {
+    spider_client_t *tab = g_tabs[i];
+    if (!tab || !tab->browser) {
+      continue;
+    }
+    cef_browser_host_t *host = tab->browser->get_host(tab->browser);
+    if (host) {
+      if (host->has_dev_tools(host)) {
+        host->close_dev_tools(host);
+      }
+      host->base.release(&host->base);
+    }
+  }
 }
 
 void spider_tabs_close_all(void) {

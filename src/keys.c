@@ -14,6 +14,12 @@ enum {
   SPIDER_VK_UP = 0x26,
   SPIDER_VK_RIGHT = 0x27,
   SPIDER_VK_DOWN = 0x28,
+  SPIDER_VK_PRIOR = 0x21,
+  SPIDER_VK_NEXT = 0x22,
+  SPIDER_VK_END = 0x23,
+  SPIDER_VK_HOME = 0x24,
+  SPIDER_VK_INSERT = 0x2D,
+  SPIDER_VK_DELETE = 0x2E,
   SPIDER_VK_NUMPAD0 = 0x60,
   SPIDER_VK_ADD = 0x6B,
   SPIDER_VK_SUBTRACT = 0x6D,
@@ -86,6 +92,18 @@ int spider_key_token(const cef_key_event_t *event, char *out, size_t out_len) {
     name = "right";
   } else if (key == SPIDER_VK_DOWN) {
     name = "down";
+  } else if (key == SPIDER_VK_INSERT) {
+    name = "insert";
+  } else if (key == SPIDER_VK_DELETE) {
+    name = "delete";
+  } else if (key == SPIDER_VK_HOME) {
+    name = "home";
+  } else if (key == SPIDER_VK_END) {
+    name = "end";
+  } else if (key == SPIDER_VK_PRIOR) {
+    name = "pageup";
+  } else if (key == SPIDER_VK_NEXT) {
+    name = "pagedown";
   } else if (key >= 'A' && key <= 'Z' && !ctrl && !alt) {
     letter[0] = (char)(shift ? key : key - 'A' + 'a');
     letter[1] = '\0';
@@ -245,6 +263,14 @@ static void command_key(const cef_key_event_t *event) {
     spider_ui_entry_backspace();
     return;
   }
+  if (key == SPIDER_VK_DELETE) {
+    spider_ui_entry_delete();
+    return;
+  }
+  if (key == SPIDER_VK_HOME || key == SPIDER_VK_END) {
+    spider_ui_entry_jump(key == SPIDER_VK_END);
+    return;
+  }
   if (key == SPIDER_VK_LEFT) {
     spider_ui_entry_move(-1);
     return;
@@ -330,6 +356,23 @@ int spider_handle_key(spider_client_t *client, const cef_key_event_t *event) {
   char token[64];
   int have_token = spider_key_token(event, token, sizeof(token));
 
+  if (spider_menu_is_open()) {
+    if (have_token) {
+      if (strcmp(token, "j") == 0 || strcmp(token, "down") == 0 || strcmp(token, "tab") == 0) {
+        spider_menu_move(1);
+      } else if (strcmp(token, "k") == 0 || strcmp(token, "up") == 0 ||
+                 strcmp(token, "shift-tab") == 0) {
+        spider_menu_move(-1);
+      } else if (strcmp(token, "return") == 0 || strcmp(token, "space") == 0) {
+        spider_menu_activate(spider_menu_selected());
+      } else if (strcmp(token, "escape") == 0) {
+        spider_menu_close();
+      }
+      spider_ui_refresh();
+    }
+    return 1;
+  }
+
   if (spider_ui_perm_open()) {
     if (have_token) {
       if (strcmp(token, "y") == 0) {
@@ -382,7 +425,14 @@ int spider_handle_key(spider_client_t *client, const cef_key_event_t *event) {
     return 0;
   }
   if (mode == SPIDER_MODE_COMMAND) {
-    if (!alt_down(event) && !ctrl_down(event)) {
+    int key = event->windows_key_code;
+    int paste = (ctrl_down(event) && !alt_down(event) && key == 'V') ||
+                (shift_down(event) && !ctrl_down(event) && key == SPIDER_VK_INSERT);
+    if (paste) {
+      if (once(event)) {
+        spider_ui_entry_paste_clipboard();
+      }
+    } else if (!alt_down(event) && !ctrl_down(event)) {
       command_key(event);
     }
     return 1;
@@ -490,6 +540,24 @@ int spider_map_sdl_key(int scancode, int keycode, uint16_t mod, int repeat,
   switch (keycode) {
     case SDLK_ESCAPE:
       out->windows_key_code = SPIDER_VK_ESCAPE;
+      break;
+    case SDLK_INSERT:
+      out->windows_key_code = SPIDER_VK_INSERT;
+      break;
+    case SDLK_DELETE:
+      out->windows_key_code = SPIDER_VK_DELETE;
+      break;
+    case SDLK_HOME:
+      out->windows_key_code = SPIDER_VK_HOME;
+      break;
+    case SDLK_END:
+      out->windows_key_code = SPIDER_VK_END;
+      break;
+    case SDLK_PAGEUP:
+      out->windows_key_code = SPIDER_VK_PRIOR;
+      break;
+    case SDLK_PAGEDOWN:
+      out->windows_key_code = SPIDER_VK_NEXT;
       break;
     case SDLK_TAB:
       out->windows_key_code = SPIDER_VK_TAB;

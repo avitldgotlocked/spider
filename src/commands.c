@@ -785,7 +785,7 @@ static void cmd_view_source(spider_client_t *c, const char *arg, int count, void
 
 static void cmd_devtools(spider_client_t *c, const char *arg, int count, void *data) {
   (void)arg, (void)count, (void)data;
-  spider_tab_devtools(c);
+  spider_tab_devtools(c, 1, -1, -1);
 }
 
 static void cmd_print(spider_client_t *c, const char *arg, int count, void *data) {
@@ -923,6 +923,18 @@ static void cmd_screenshot(spider_client_t *c, const char *arg, int count, void 
   }
   spider_ui_flash(msg);
   g_free(path);
+}
+
+static void cmd_debug_click(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)count, (void)data;
+  int x = 0;
+  int y = 0;
+  char which[16] = "left";
+  if (sscanf(arg, "%d %d %15s", &x, &y, which) < 2) {
+    spider_ui_flash("debug-click X Y [left|right]");
+    return;
+  }
+  spider_ui_debug_click(x, y, strcmp(which, "right") == 0);
 }
 
 static void cmd_plugins(spider_client_t *c, const char *arg, int count, void *data) {
@@ -1068,7 +1080,7 @@ static void register_builtins(void) {
   add("mark-set", cmd_mark, "Set mark (a-z tab, A-Z global).", 0, GINT_TO_POINTER(0));
   add("mark-jump", cmd_mark, "Jump to mark ('' = before last jump).", 0, GINT_TO_POINTER(1));
   add("view-source", cmd_view_source, "Show the page source.", 0, NULL);
-  add("devtools", cmd_devtools, "Open developer tools in a tab.", 0, NULL);
+  add("devtools", cmd_devtools, "Open or close the developer tools window for this tab.", 0, NULL);
   add("print", cmd_print, "Save the page as PDF [PATH].", 0, NULL);
   add("pdf-save", cmd_print, "Save the page as PDF [PATH].", 0, NULL);
   add("spawn", cmd_spawn, "spawn [-u] [-o] COMMAND: run a program or userscript.", 0, NULL);
@@ -1085,6 +1097,8 @@ static void register_builtins(void) {
   add("config-source", cmd_config_source, "Reload config and init.lua.", 0, NULL);
   add("messages", cmd_messages, "Show the message log.", 0, NULL);
   add("plugins", cmd_plugins, "List plugins and their status.", 0, NULL);
+  spider_command_register("debug-click", cmd_debug_click, "debug-click X Y [left|right]",
+                          SPIDER_CMD_HIDDEN, NULL, NULL);
   add("screenshot", cmd_screenshot, "screenshot [PATH]: save the window as PNG.", 0, NULL);
   add("rules", cmd_rules, "List request rules and their hit counts.", 0, NULL);
   add("adblock-lists", cmd_adblock_lists, "Show the filter lists.", 0, NULL);

@@ -494,6 +494,92 @@ char *spider_tab_title_format(const char *fmt, spider_client_t *tab, int index,
                               const char *title);
 int spider_ui_tab_at_x(int x, int window_w);
 int spider_ui_screenshot(const char *path, char *err, size_t errlen);
+
+typedef enum {
+  SPIDER_MENU_SEPARATOR = 0,
+  SPIDER_MENU_CEF,
+  SPIDER_MENU_OPEN_TAB,
+  SPIDER_MENU_OPEN_BACKGROUND,
+  SPIDER_MENU_OPEN_PRIVATE,
+  SPIDER_MENU_COPY,
+  SPIDER_MENU_DOWNLOAD,
+  SPIDER_MENU_SEARCH,
+  SPIDER_MENU_BOOKMARK,
+  SPIDER_MENU_PRINT,
+  SPIDER_MENU_VIEW_SOURCE,
+  SPIDER_MENU_DEVTOOLS,
+  SPIDER_MENU_EDITOR,
+  SPIDER_MENU_LUA
+} spider_menu_action_t;
+
+enum { SPIDER_MEDIA_NONE = 0, SPIDER_MEDIA_IMAGE, SPIDER_MEDIA_VIDEO, SPIDER_MEDIA_AUDIO };
+
+enum {
+  SPIDER_EDIT_UNDO = 1 << 0,
+  SPIDER_EDIT_REDO = 1 << 1,
+  SPIDER_EDIT_CUT = 1 << 2,
+  SPIDER_EDIT_COPY = 1 << 3,
+  SPIDER_EDIT_PASTE = 1 << 4,
+  SPIDER_EDIT_SELECT_ALL = 1 << 5
+};
+
+enum {
+  SPIDER_CEF_BACK = 100,
+  SPIDER_CEF_FORWARD = 101,
+  SPIDER_CEF_RELOAD = 102,
+  SPIDER_CEF_UNDO = 110,
+  SPIDER_CEF_REDO = 111,
+  SPIDER_CEF_CUT = 112,
+  SPIDER_CEF_COPY = 113,
+  SPIDER_CEF_PASTE = 114,
+  SPIDER_CEF_SELECT_ALL = 117
+};
+
+typedef struct {
+  char *label;
+  spider_menu_action_t action;
+  int cef_id;
+  char *arg;
+  int enabled;
+  int lua_id;
+} spider_menu_item_t;
+
+typedef struct {
+  int editable;
+  int media;
+  int edit_flags;
+  int can_back;
+  int can_forward;
+  int x;
+  int y;
+  char *link;
+  char *src;
+  char *selection;
+  char *page_url;
+  GPtrArray *spelling;
+} spider_menu_info_t;
+
+struct _cef_context_menu_params_t;
+struct _cef_menu_model_t;
+struct _cef_run_context_menu_callback_t;
+GPtrArray *spider_menu_build(const spider_menu_info_t *info);
+void spider_menu_add_lua_item(GPtrArray *items, const char *label, int lua_id);
+void spider_menu_info_clear(spider_menu_info_t *info);
+int spider_menu_open(spider_client_t *client, struct _cef_context_menu_params_t *params,
+                     struct _cef_menu_model_t *model,
+                     struct _cef_run_context_menu_callback_t *callback);
+int spider_menu_is_open(void);
+GPtrArray *spider_menu_items(void);
+int spider_menu_selected(void);
+void spider_menu_select(int index);
+void spider_menu_move(int delta);
+void spider_menu_activate(int index);
+void spider_menu_close(void);
+void spider_menu_tab_closed(spider_client_t *client);
+void spider_ui_menu_show(int dip_x, int dip_y);
+void spider_ui_debug_click(int x, int y, int right);
+void spider_lua_menu_items(GPtrArray *items, const spider_menu_info_t *info);
+void spider_lua_menu_activate(int lua_id, spider_client_t *tab, const spider_menu_info_t *info);
 void spider_ui_set_favicon(spider_client_t *client, const void *rgba, int width, int height);
 void spider_favicon_urls_changed(spider_client_t *client, cef_string_list_t urls);
 void spider_ui_enter_custom_mode(int bind_mode);
@@ -518,6 +604,15 @@ void spider_tab_goto(int number);
 void spider_buffer(const char *stem);
 void spider_password_fill(spider_client_t *client);
 void spider_login_offer(const char *host, const char *user, const char *pass);
+int spider_is_local_address(const char *text);
+char *spider_startpage_html(const char *logo_uri);
+void spider_ui_entry_paste(const char *text);
+void spider_ui_entry_paste_clipboard(void);
+void spider_ui_entry_jump(int to_end);
+void spider_ui_entry_delete(void);
+enum { SPIDER_LOGIN_SKIP = 0, SPIDER_LOGIN_NEW, SPIDER_LOGIN_UPDATE };
+int spider_login_decide(const char *const *users, const char *const *passes, int count,
+                        const char *user, const char *pass);
 void spider_edit_field(spider_client_t *client);
 int spider_take_editor_title(spider_client_t *client, const char *title);
 void spider_bookmark_add(spider_client_t *client);
@@ -559,7 +654,9 @@ spider_client_t *spider_tab_create_private(const char *url);
 void spider_tab_focus_last(void);
 void spider_tab_move(spider_client_t *client, int index);
 void spider_tab_only(spider_client_t *keep);
-void spider_tab_devtools(spider_client_t *client);
+void spider_tab_devtools(spider_client_t *client, int toggle, int x, int y);
+void spider_tabs_close_devtools(void);
+struct _cef_client_t *spider_devtools_client(void);
 int spider_tab_force_close(void);
 void spider_tab_close_forced(spider_client_t *client);
 GPid spider_editor_spawn(const char *path);

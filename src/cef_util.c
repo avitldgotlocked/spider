@@ -60,6 +60,61 @@ void spider_exec_js(cef_browser_t *browser, const char *js) {
   frame->base.release(&frame->base);
 }
 
+int spider_is_local_address(const char *text) {
+  if (!text || !text[0]) {
+    return 0;
+  }
+  char host[256];
+  size_t n = 0;
+  if (text[0] == '[') {
+    const char *end = strchr(text, ']');
+    if (!end || (size_t)(end - text) >= sizeof(host)) {
+      return 0;
+    }
+    n = (size_t)(end - text - 1);
+    memcpy(host, text + 1, n);
+    host[n] = '\0';
+    char after = end[1];
+    if (after != '\0' && after != ':' && after != '/' && after != '?' && after != '#') {
+      return 0;
+    }
+    return strcmp(host, "::1") == 0;
+  }
+  while (text[n] && text[n] != ':' && text[n] != '/' && text[n] != '?' && text[n] != '#') {
+    if (n + 1 >= sizeof(host)) {
+      return 0;
+    }
+    host[n] = text[n];
+    n++;
+  }
+  host[n] = '\0';
+  if (n == 0) {
+    return 0;
+  }
+  if (text[n] == ':') {
+    const char *port = text + n + 1;
+    size_t digits = 0;
+    while (port[digits] >= '0' && port[digits] <= '9') {
+      digits++;
+    }
+    if (digits == 0 || digits > 5 ||
+        (port[digits] && port[digits] != '/' && port[digits] != '?' && port[digits] != '#')) {
+      return 0;
+    }
+  }
+  if (g_ascii_strcasecmp(host, "localhost") == 0 || g_str_has_suffix(host, ".localhost") ||
+      strcmp(host, "0.0.0.0") == 0) {
+    return 1;
+  }
+  unsigned a, b, c, d;
+  char extra;
+  if (sscanf(host, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 && a == 127 && b < 256 &&
+      c < 256 && d < 256) {
+    return 1;
+  }
+  return 0;
+}
+
 void spider_normalize_url(const char *text, char *out, size_t out_len) {
   if (!text) {
     text = "";
@@ -117,8 +172,8 @@ void spider_normalize_url(const char *text, char *out, size_t out_len) {
     }
   }
   int search = space != NULL;
-  if (!search && strncmp(trimmed, "localhost", 9) != 0 &&
-      strchr(trimmed, '.') == NULL) {
+  int local = !search && spider_is_local_address(trimmed);
+  if (!search && !local && strchr(trimmed, '.') == NULL) {
     search = 1;
   }
   if (search) {
@@ -134,5 +189,5 @@ void spider_normalize_url(const char *text, char *out, size_t out_len) {
     g_free(escaped);
     return;
   }
-  snprintf(out, out_len, "https://%s", trimmed);
+  snprintf(out, out_len, "%s://%s", local ? "http" : "https", trimmed);
 }

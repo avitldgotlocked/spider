@@ -1528,6 +1528,163 @@ static int tab_set_color(lua_State *s) {
   return 0;
 }
 
+enum {
+  MENU_WHEN_LINK = 1 << 0,
+  MENU_WHEN_IMAGE = 1 << 1,
+  MENU_WHEN_VIDEO = 1 << 2,
+  MENU_WHEN_AUDIO = 1 << 3,
+  MENU_WHEN_SELECTION = 1 << 4,
+  MENU_WHEN_EDITABLE = 1 << 5,
+  MENU_WHEN_PAGE = 1 << 6
+};
+
+typedef struct {
+  int id;
+  char *label;
+  pending_fn_t *fn;
+  int when;
+} lua_menu_item_t;
+
+static GPtrArray *g_menu_items = NULL;
+static int g_menu_serial = 0;
+
+static void lua_menu_item_free(gpointer data) {
+  lua_menu_item_t *m = data;
+  g_free(m->label);
+  pending_free(m->fn);
+  g_free(m);
+}
+
+static int menu_when_from_name(const char *name) {
+  static const struct {
+    const char *name;
+    int bit;
+  } names[] = {{"link", MENU_WHEN_LINK},           {"image", MENU_WHEN_IMAGE},
+               {"video", MENU_WHEN_VIDEO},         {"audio", MENU_WHEN_AUDIO},
+               {"media", MENU_WHEN_IMAGE | MENU_WHEN_VIDEO | MENU_WHEN_AUDIO},
+               {"selection", MENU_WHEN_SELECTION}, {"editable", MENU_WHEN_EDITABLE},
+               {"page", MENU_WHEN_PAGE}};
+  for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
+    if (strcmp(names[i].name, name) == 0) {
+      return names[i].bit;
+    }
+  }
+  return 0;
+}
+
+static int menu_context(const spider_menu_info_t *info) {
+  int mask = 0;
+  if (info->link && info->link[0]) {
+    mask |= MENU_WHEN_LINK;
+  }
+  if (info->media == SPIDER_MEDIA_IMAGE) {
+    mask |= MENU_WHEN_IMAGE;
+  } else if (info->media == SPIDER_MEDIA_VIDEO) {
+    mask |= MENU_WHEN_VIDEO;
+  } else if (info->media == SPIDER_MEDIA_AUDIO) {
+    mask |= MENU_WHEN_AUDIO;
+  }
+  if (info->selection && info->selection[0]) {
+    mask |= MENU_WHEN_SELECTION;
+  }
+  if (info->editable) {
+    mask |= MENU_WHEN_EDITABLE;
+  }
+  if (!mask) {
+    mask = MENU_WHEN_PAGE;
+  }
+  return mask;
+}
+
+static int l_menu_item(lua_State *s) {
+  const char *label = luaL_checkstring(s, 1);
+  luaL_checktype(s, 2, LUA_TFUNCTION);
+  int when = 0;
+  if (lua_type(s, 3) == LUA_TTABLE && lua_getfield(s, 3, "when") == LUA_TTABLE) {
+    lua_Integer n = (lua_Integer)luaL_len(s, -1);
+    for (lua_Integer i = 1; i <= n; i++) {
+      lua_rawgeti(s, -1, i);
+      const char *name = lua_tostring(s, -1);
+      int bit = name ? menu_when_from_name(name) : 0;
+      if (!bit) {
+        return luaL_error(s, "menu_item: unknown context %s (link, image, video, audio, media, "
+                             "selection, editable, page)",
+                          name ? name : "?");
+      }
+      when |= bit;
+      lua_pop(s, 1);
+    }
+  }
+  if (!g_menu_items) {
+    g_menu_items = g_ptr_array_new_with_free_func(lua_menu_item_free);
+  }
+  lua_menu_item_t *m = g_new0(lua_menu_item_t, 1);
+  m->id = ++g_menu_serial;
+  m->label = g_strdup(label);
+  m->fn = pending_new(s, 2);
+  m->when = when;
+  g_ptr_array_add(g_menu_items, m);
+  lua_pushinteger(s, m->id);
+  return 1;
+}
+
+static int l_remove_menu_item(lua_State *s) {
+  int id = (int)luaL_checkinteger(s, 1);
+  for (guint i = 0; g_menu_items && i < g_menu_items->len; i++) {
+    lua_menu_item_t *m = g_ptr_array_index(g_menu_items, i);
+    if (m->id == id) {
+      g_ptr_array_remove_index(g_menu_items, i);
+      lua_pushboolean(s, 1);
+      return 1;
+    }
+  }
+  lua_pushboolean(s, 0);
+  return 1;
+}
+
+void spider_lua_menu_items(GPtrArray *items, const spider_menu_info_t *info) {
+  if (!g_menu_items) {
+    return;
+  }
+  int mask = menu_context(info);
+  for (guint i = 0; i < g_menu_items->len; i++) {
+    lua_menu_item_t *m = g_ptr_array_index(g_menu_items, i);
+    if (!m->when || (m->when & mask)) {
+      spider_menu_add_lua_item(items, m->label, m->id);
+    }
+  }
+}
+
+static void set_string_field(lua_State *s, const char *key, const char *value) {
+  if (value && value[0]) {
+    lua_pushstring(s, value);
+    lua_setfield(s, -2, key);
+  }
+}
+
+void spider_lua_menu_activate(int lua_id, spider_client_t *tab, const spider_menu_info_t *info) {
+  for (guint i = 0; g_menu_items && i < g_menu_items->len; i++) {
+    lua_menu_item_t *m = g_ptr_array_index(g_menu_items, i);
+    if (m->id != lua_id || !pending_push(m->fn)) {
+      continue;
+    }
+    spider_lua_push_tab(L, tab);
+    lua_createtable(L, 0, 6);
+    set_string_field(L, "link", info->link);
+    set_string_field(L, "src", info->src);
+    set_string_field(L, "selection", info->selection);
+    set_string_field(L, "page", info->page_url);
+    set_string_field(L, "media", info->media == SPIDER_MEDIA_IMAGE   ? "image"
+                                 : info->media == SPIDER_MEDIA_VIDEO ? "video"
+                                 : info->media == SPIDER_MEDIA_AUDIO ? "audio"
+                                                                     : NULL);
+    lua_pushboolean(L, info->editable);
+    lua_setfield(L, -2, "editable");
+    spider_lua_pcall(2, 0, "menu item");
+    return;
+  }
+}
+
 static void set_funcs(lua_State *s, int table, const luaL_Reg *funcs) {
   for (; funcs->name; funcs++) {
     lua_pushcfunction(s, funcs->func);
@@ -1543,7 +1700,8 @@ static const luaL_Reg k_ext[] = {
     {"segment", l_segment},       {"panel", l_panel},     {"mode_define", l_mode_define},
     {"mode_enter", l_mode_enter}, {"rule", l_rule},       {"unrule", l_unrule},
     {"search_engine", l_search_engine}, {"url_source", l_url_source},
-    {"prompt_set", l_prompt_set},
+    {"prompt_set", l_prompt_set},  {"menu_item", l_menu_item},
+    {"remove_menu_item", l_remove_menu_item},
     {NULL, NULL}};
 
 static const luaL_Reg k_json[] = {{"encode", l_json_encode}, {"decode", l_json_decode},
@@ -1580,6 +1738,12 @@ void spider_lua_ext_shutdown(void) {
   }
   if (g_mode_hooks) {
     g_hash_table_remove_all(g_mode_hooks);
+  }
+  if (spider_menu_is_open()) {
+    spider_menu_close();
+  }
+  if (g_menu_items) {
+    g_ptr_array_set_size(g_menu_items, 0);
   }
   for (int i = 0; spider_lua_tabs_reset_colors(i); i++) {
   }

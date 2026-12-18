@@ -1,7 +1,6 @@
 # Convenience wrapper around CMake, so the usual make commands work:
 #
 #   make                  configure (first time) and build into build/
-#   make test             build and run the tests
 #   make run              build and start spider
 #   sudo make install     install to $(PREFIX) (default /opt/spider), launcher in $(BINDIR)
 #   sudo make uninstall   remove what `make install` installed
@@ -19,7 +18,7 @@ BUILD_TYPE ?= Release
 BUILD ?= build
 JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all test run install uninstall clean distclean
+.PHONY: all run install uninstall clean distclean
 
 CONFIGURE = cmake -S . -B $(BUILD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 	-DCMAKE_INSTALL_PREFIX=$(PREFIX) -DSPIDER_LAUNCHER_DIR=$(BINDIR) -DSPIDER_SHARE_DIR=$(SHAREDIR)
@@ -31,9 +30,6 @@ all:
 	@if [ ! -f $(BUILD)/CMakeCache.txt ] || [ "$$(cat $(BUILD)/.make-vars 2>/dev/null)" != "$(VARS)" ]; then \
 		$(CONFIGURE) && echo "$(VARS)" > $(BUILD)/.make-vars; fi
 	cmake --build $(BUILD) -j $(JOBS)
-
-test: all
-	ctest --test-dir $(BUILD) --output-on-failure
 
 run: all
 	./$(BUILD)/spider

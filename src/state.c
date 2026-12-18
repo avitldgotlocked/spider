@@ -75,22 +75,6 @@ const char *spider_prompt_selected(void) {
   return NULL;
 }
 
-static char *html_escape(const char *text) {
-  GString *out = g_string_new("");
-  for (const char *p = text ? text : ""; *p; p++) {
-    if (*p == '&') {
-      g_string_append(out, "&amp;");
-    } else if (*p == '<') {
-      g_string_append(out, "&lt;");
-    } else if (*p == '>') {
-      g_string_append(out, "&gt;");
-    } else {
-      g_string_append_c(out, *p);
-    }
-  }
-  return g_string_free(out, FALSE);
-}
-
 char *spider_key_menu(void) {
   GString *text = g_string_new("");
   for (int i = 0; i < spider_key_count(); i++) {
@@ -109,47 +93,22 @@ char *spider_key_menu(void) {
 }
 
 const char *spider_home_url(void) {
-  if (g_home_url[0]) {
-    return g_home_url;
-  }
   char exe[4096];
   spider_exe_dir(exe, sizeof(exe));
   char *logo_path = g_build_filename(exe, "logo.png", NULL);
   char *logo_uri = g_filename_to_uri(logo_path, NULL, NULL);
   g_free(logo_path);
-  GString *html = g_string_new(
-      "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>spider</title>"
-      "<style>"
-      "html,body{margin:0;background:#000;color:#fff;font:16px sans-serif;}"
-      "body{display:flex;flex-direction:column;align-items:center;padding:48px 24px;}"
-      "img{width:128px;height:128px;}"
-      "h1{font-weight:500;font-size:32px;margin:16px 0 28px;}"
-      "table{border-collapse:collapse;}"
-      "td{padding:4px 18px 4px 0;vertical-align:top;}"
-      "td:first-child{font-family:monospace;white-space:nowrap;color:#ddd;}"
-      "</style></head><body>");
-  if (logo_uri) {
-    char *escaped = html_escape(logo_uri);
-    g_string_append_printf(html, "<img src=\"%s\" alt=\"\">", escaped);
-    g_free(escaped);
-  }
-  g_string_append(html, "<h1>spider</h1><table>");
-  for (int i = 0; i < spider_key_count(); i++) {
-    char *key = html_escape(spider_key_name(i));
-    char *action = html_escape(spider_key_action(i));
-    g_string_append_printf(html, "<tr><td>%s</td><td>%s</td></tr>", key, action);
-    g_free(key);
-    g_free(action);
-  }
-  g_string_append(html, "</table></body></html>");
+  char *html = spider_startpage_html(logo_uri);
   char *page = data_file("home.html");
-  g_file_set_contents(page, html->str, (gssize)html->len, NULL);
-  g_string_free(html, TRUE);
-  char *uri = g_filename_to_uri(page, NULL, NULL);
-  g_free(page);
+  g_file_set_contents(page, html, -1, NULL);
+  g_free(html);
   g_free(logo_uri);
-  snprintf(g_home_url, sizeof(g_home_url), "%s", uri ? uri : "about:blank");
-  g_free(uri);
+  if (!g_home_url[0]) {
+    char *uri = g_filename_to_uri(page, NULL, NULL);
+    snprintf(g_home_url, sizeof(g_home_url), "%s", uri ? uri : "about:blank");
+    g_free(uri);
+  }
+  g_free(page);
   return g_home_url;
 }
 

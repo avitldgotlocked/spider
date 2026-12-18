@@ -87,11 +87,20 @@ static const char *k_content_hook =
     "return ['text','search','email','url','password','tel','number'].indexOf(type)>=0;}"
     "document.addEventListener('focusin',function(ev){"
     "console.log('spider:focus '+(editable(ev.target)?'1':'0'));},true);"
+    "function userField(form){"
+    "var all=Array.prototype.slice.call(form.querySelectorAll('input'));"
+    "var named=all.filter(function(i){var t=(i.type||'text').toLowerCase();"
+    "if(t!=='text'&&t!=='email'&&t!=='tel')return false;"
+    "var hint=((i.autocomplete||'')+' '+(i.name||'')+' '+(i.id||'')).toLowerCase();"
+    "return t==='email'||/user|login|email|account|identifier/.test(hint);});"
+    "return named.filter(function(i){return i.value;})[0]||null;}"
     "document.addEventListener('submit',function(ev){"
     "var form=ev.target; if(!form||!form.querySelector)return;"
-    "var pass=form.querySelector('input[type=password]'); if(!pass)return;"
-    "var user=form.querySelector('input[type=email],input[type=text],input[name=user],input[name=username],input[name=login]');"
-    "console.log('spider:login\\t'+location.host+'\\t'+(user?user.value:'')+'\\t'+pass.value);"
+    "var pass=Array.prototype.slice.call(form.querySelectorAll('input[type=password]'))"
+    ".filter(function(i){return i.value;})[0];"
+    "var user=userField(form);"
+    "if(!pass&&!user)return;"
+    "console.log('spider:login\\t'+location.host+'\\t'+(user?user.value:'')+'\\t'+(pass?pass.value:''));"
     "},true);})();";
 
 static const SecretSchema k_secret_schema = {
@@ -1303,6 +1312,7 @@ void spider_page_message(spider_client_t *client, const char *message) {
 }
 
 static void append_file_login(const char *host, const char *user, const char *pass);
+static void remove_file_login(const char *host, const char *user);
 
 static int secret_save(const char *host, const char *user, const char *pass) {
   GError *error = NULL;
@@ -1318,13 +1328,76 @@ static int secret_save(const char *host, const char *user, const char *pass) {
   return 1;
 }
 
+int spider_login_decide(const char *const *users, const char *const *passes, int count,
+                        const char *user, const char *pass) {
+  if (!pass || !pass[0]) {
+    return SPIDER_LOGIN_SKIP;
+  }
+  int known_user = 0;
+  for (int i = 0; i < count; i++) {
+    const char *u = users[i] ? users[i] : "";
+    const char *p = passes[i] ? passes[i] : "";
+    if (strcmp(u, user ? user : "") == 0) {
+      if (strcmp(p, pass) == 0) {
+        return SPIDER_LOGIN_SKIP;
+      }
+      known_user = 1;
+    } else if ((!user || !user[0]) && strcmp(p, pass) == 0) {
+      return SPIDER_LOGIN_SKIP;
+    }
+  }
+  return known_user ? SPIDER_LOGIN_UPDATE : SPIDER_LOGIN_NEW;
+}
+
+static char g_recent_host[512];
+static char g_recent_user[512];
+static gint64 g_recent_at = 0;
+
 void spider_login_offer(const char *host, const char *user, const char *pass) {
-  snprintf(g_pending_host, sizeof(g_pending_host), "%s", host ? host : "");
-  snprintf(g_pending_user, sizeof(g_pending_user), "%s", user ? user : "");
-  snprintf(g_pending_pass, sizeof(g_pending_pass), "%s", pass ? pass : "");
-  char text[256];
-  snprintf(text, sizeof(text), "save login for %s? y/n",
-           g_pending_host[0] ? g_pending_host : "this site");
+  host = host ? host : "";
+  user = user ? user : "";
+  pass = pass ? pass : "";
+  gint64 now = g_get_monotonic_time();
+  if (!pass[0]) {
+    if (user[0]) {
+      snprintf(g_recent_host, sizeof(g_recent_host), "%s", host);
+      snprintf(g_recent_user, sizeof(g_recent_user), "%s", user);
+      g_recent_at = now;
+    }
+    return;
+  }
+  if (!user[0] && g_recent_at && now - g_recent_at < 10 * 60 * G_USEC_PER_SEC &&
+      strcmp(g_recent_host, host) == 0) {
+    user = g_recent_user;
+  }
+  load_logins(host);
+  const char **users = g_new0(const char *, (gsize)g_login_count + 1);
+  const char **passes = g_new0(const char *, (gsize)g_login_count + 1);
+  for (int i = 0; i < g_login_count; i++) {
+    users[i] = g_logins[i].user;
+    passes[i] = g_logins[i].pass;
+  }
+  int decision = spider_login_decide(users, passes, g_login_count, user, pass);
+  g_free(users);
+  g_free(passes);
+  free_logins();
+  if (decision == SPIDER_LOGIN_SKIP) {
+    return;
+  }
+  snprintf(g_pending_host, sizeof(g_pending_host), "%s", host);
+  snprintf(g_pending_user, sizeof(g_pending_user), "%s", user);
+  snprintf(g_pending_pass, sizeof(g_pending_pass), "%s", pass);
+  g_recent_at = 0;
+  const char *site = host[0] ? host : "this site";
+  char text[512];
+  if (decision == SPIDER_LOGIN_UPDATE) {
+    snprintf(text, sizeof(text), "update saved password for %s on %s? y/n",
+             user[0] ? user : "this login", site);
+  } else if (user[0]) {
+    snprintf(text, sizeof(text), "save login for %s on %s? y/n", user, site);
+  } else {
+    snprintf(text, sizeof(text), "save login for %s? y/n", site);
+  }
   spider_ui_confirm("login", text);
 }
 
@@ -1346,10 +1419,47 @@ void spider_confirm_result(int yes) {
   }
   if (strcmp(kind, "login") == 0 && yes) {
     if (!secret_save(g_pending_host, g_pending_user, g_pending_pass)) {
+      remove_file_login(g_pending_host, g_pending_user);
       append_file_login(g_pending_host, g_pending_user, g_pending_pass);
     }
     spider_ui_flash("saved login");
   }
+}
+
+static void remove_file_login(const char *host, const char *user) {
+  char *path = data_file("logins");
+  char *text = NULL;
+  if (!g_file_get_contents(path, &text, NULL, NULL)) {
+    g_free(path);
+    return;
+  }
+  GString *kept = g_string_new(NULL);
+  int removed = 0;
+  char **lines = g_strsplit(text, "\n", -1);
+  for (int i = 0; lines[i]; i++) {
+    if (!lines[i][0]) {
+      continue;
+    }
+    const char *pos = lines[i];
+    char *row_host = unescape_field(pos, &pos);
+    char *row_user = *pos == '\t' ? unescape_field(pos + 1, &pos) : g_strdup("");
+    if (g_ascii_strcasecmp(row_host, host) == 0 && strcmp(row_user, user) == 0) {
+      removed = 1;
+    } else {
+      g_string_append(kept, lines[i]);
+      g_string_append_c(kept, '\n');
+    }
+    g_free(row_host);
+    g_free(row_user);
+  }
+  if (removed) {
+    g_file_set_contents_full(path, kept->str, (gssize)kept->len,
+                             G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+  }
+  g_strfreev(lines);
+  g_string_free(kept, TRUE);
+  g_free(text);
+  g_free(path);
 }
 
 static void append_file_login(const char *host, const char *user, const char *pass) {
@@ -1362,7 +1472,7 @@ static void append_file_login(const char *host, const char *user, const char *pa
   GFileOutputStream *stream =
       g_file_append_to(file, G_FILE_CREATE_NONE, NULL, NULL);
   if (!stream) {
-    stream = g_file_create(file, G_FILE_CREATE_NONE, NULL, NULL);
+    stream = g_file_create(file, G_FILE_CREATE_PRIVATE, NULL, NULL);
   }
   if (stream) {
     g_output_stream_write_all(G_OUTPUT_STREAM(stream), row, strlen(row), NULL, NULL,

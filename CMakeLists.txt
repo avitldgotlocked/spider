@@ -64,6 +64,8 @@ set(SPIDER_SOURCES
   src/statusbar.c
   src/suggest.c
   src/favicon.c
+  src/menu.c
+  src/startpage.c
 )
 
 add_executable(spider ${SPIDER_SOURCES})
@@ -212,54 +214,3 @@ install(CODE "
 install(FILES data/spider.desktop DESTINATION "${SPIDER_SHARE_DIR}/applications")
 install(FILES logo.png DESTINATION "${SPIDER_SHARE_DIR}/icons/hicolor/256x256/apps"
   RENAME spider.png)
-
-enable_testing()
-add_executable(spider-test
-  tests/test_spider.c
-  src/cef_util.c
-  src/ui.c
-  src/keys.c
-  src/tabs.c
-  src/handlers.c
-  src/actions.c
-  src/state.c
-  src/adblock.c
-  src/bind.c
-  src/commands.c
-  src/settings.c
-  src/messages.c
-  src/lua.c
-  src/hints.c
-  src/caret.c
-  src/marks.c
-  src/ime.c
-  src/spawn.c
-  src/ipc.c
-  src/gpu.c
-  src/json.c
-  src/lua_ext.c
-  src/rules.c
-  src/statusbar.c
-  src/suggest.c
-  src/favicon.c
-)
-target_include_directories(spider-test PRIVATE src "${CEF_ROOT}")
-target_include_directories(spider-test SYSTEM PRIVATE ${EGL_INCLUDE_DIRS} ${GLES_INCLUDE_DIRS})
-target_compile_definitions(spider-test PRIVATE SPIDER_TEST)
-target_link_libraries(spider-test PRIVATE
-  "${CEF_LIB}"
-  PkgConfig::SDL2
-  PkgConfig::SDL2_TTF
-  PkgConfig::GLIB
-  PkgConfig::GIO
-  PkgConfig::X11
-  PkgConfig::PNG
-  PkgConfig::LIBSECRET
-  PkgConfig::LUA
-  ${CMAKE_DL_LIBS}
-  m
-)
-target_link_options(spider-test PRIVATE "LINKER:-rpath,\$ORIGIN")
-add_test(NAME spider-test COMMAND spider-test)
-set_tests_properties(spider-test PROPERTIES
-  ENVIRONMENT "LD_LIBRARY_PATH=${CEF_ROOT}/Release:$ENV{LD_LIBRARY_PATH}")

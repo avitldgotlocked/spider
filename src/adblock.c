@@ -201,6 +201,16 @@ static const char *k_youtube =
     "    } catch (e) {}\n"
     "    return o;\n"
     "  }\n"
+    "  function trap(name) {\n"
+    "    var held = scrub(window[name], 0);\n"
+    "    try {\n"
+    "      Object.defineProperty(window, name, {configurable: true, enumerable: true,\n"
+    "        get: function() { return held; },\n"
+    "        set: function(v) { held = scrub(v, 0); }});\n"
+    "    } catch (e) {}\n"
+    "  }\n"
+    "  trap('ytInitialPlayerResponse');\n"
+    "  trap('playerResponse');\n"
     "  var parse = JSON.parse;\n"
     "  JSON.parse = function(s) {\n"
     "    var v = parse.apply(this, arguments);\n"
@@ -228,6 +238,7 @@ static const char *k_youtube =
     "    if (skip) skip.click();\n"
     "  }\n"
     "  setInterval(sweep, 500);\n"
+    "  document.addEventListener('visibilitychange', sweep);\n"
     "}\n";
 
 static void init_base(cef_base_ref_counted_t *base, size_t size,
