@@ -125,7 +125,7 @@ static void section_bookmarks(GString *out) {
   g_strfreev(lines);
   g_string_append(out, "<section><h2>Bookmarks</h2>");
   if (total == 0) {
-    g_string_append(out, "<p class=\"empty\">No bookmarks yet. Press <kbd>b</kbd> on a page, or run "
+    g_string_append(out, "<p class=\"empty\">No bookmarks yet. Press <kbd>m</kbd> on a page, or run "
                          "<code>:bookmark-add</code>, to keep it here.</p>");
   } else {
     g_string_append_printf(out, "<ul class=\"grid\">%s</ul>", items->str);
@@ -366,15 +366,14 @@ char *spider_startpage_html(const char *logo_uri) {
     escape_into(html, logo_uri);
     g_string_append(html, "\" alt=\"\">");
   }
-  time_t now = time(NULL);
-  struct tm local;
-  localtime_r(&now, &local);
-  char date[64];
-  char clock[16];
-  strftime(date, sizeof(date), "%A %e %B", &local);
-  strftime(clock, sizeof(clock), "%H:%M", &local);
+  GDateTime *now = g_date_time_new_now_local();
+  char *date = g_date_time_format(now, "%A %e %B");
+  char *clock = g_date_time_format(now, "%H:%M");
   g_string_append_printf(html, "<h1>spider</h1><div id=\"clock\"><b>%s</b>%s</div></header>",
-                         clock, date);
+                         clock ? clock : "", date ? date : "");
+  g_free(date);
+  g_free(clock);
+  g_date_time_unref(now);
   GPtrArray *sites = NULL;
   for (int i = 0; sections[i]; i++) {
     const char *name = sections[i];

@@ -6,7 +6,13 @@
 #include <string.h>
 #include <unistd.h>
 #include <gio/gio.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include <wincred.h>
+#else
 #include <libsecret/secret.h>
+#endif
 
 #include "include/capi/cef_request_context_capi.h"
 #include "include/capi/cef_values_capi.h"
@@ -103,6 +109,7 @@ static const char *k_content_hook =
     "console.log('spider:login\\t'+location.host+'\\t'+(user?user.value:'')+'\\t'+(pass?pass.value:''));"
     "},true);})();";
 
+#ifndef _WIN32
 static const SecretSchema k_secret_schema = {
     "local.spider.Login",
     SECRET_SCHEMA_NONE,
@@ -111,6 +118,7 @@ static const SecretSchema k_secret_schema = {
         {"user", SECRET_SCHEMA_ATTRIBUTE_STRING},
         {NULL, 0},
     }};
+#endif
 
 static cef_browser_host_t *host_of(spider_client_t *client) {
   if (!client || !client->browser) {
@@ -397,11 +405,15 @@ GPid spider_editor_spawn(const char *path) {
   char *quoted = g_shell_quote(path);
   char *inner = g_strdup_printf("exec %s %s", editor, quoted);
   g_free(quoted);
+#ifdef _WIN32
+  int tty = 0;
+#else
   int tty = strcmp(base, "vi") == 0 || strcmp(base, "vim") == 0 ||
             strcmp(base, "nvim") == 0 || strcmp(base, "nano") == 0 ||
             strcmp(base, "emacs") == 0 || strcmp(base, "hx") == 0 ||
             strcmp(base, "micro") == 0 || strcmp(base, "ed") == 0 ||
             strcmp(base, "joe") == 0 || strcmp(base, "kak") == 0;
+#endif
   const char *terminal = g_getenv("TERMINAL");
   if (!terminal || !terminal[0]) {
     terminal = "xterm";
@@ -667,13 +679,78 @@ static void free_logins(void) {
   g_login_count = 0;
 }
 
+#ifdef _WIN32
+static wchar_t *credential_target(const char *host, const char *user) {
+  char *target = g_strdup_printf("spider/%s/%s", host, user ? user : "*");
+  wchar_t *wide = (wchar_t *)g_utf8_to_utf16(target, -1, NULL, NULL, NULL);
+  g_free(target);
+  return wide;
+}
+
+static void add_login(const char *host, const char *user, const char *pass) {
+  for (int i = 0; i < g_login_count; i++) {
+    if (strcmp(g_logins[i].user, user) == 0) {
+      return;
+    }
+  }
+  g_logins = g_renew(spider_login_t, g_logins, g_login_count + 1);
+  g_logins[g_login_count].host = g_strdup(host);
+  g_logins[g_login_count].user = g_strdup(user);
+  g_logins[g_login_count].pass = g_strdup(pass);
+  g_login_count++;
+}
+
+static void load_credentials(const char *host) {
+  if (!host || !host[0]) {
+    return;
+  }
+  wchar_t *filter = credential_target(host, NULL);
+  DWORD count = 0;
+  PCREDENTIALW *creds = NULL;
+  if (filter && CredEnumerateW(filter, 0, &count, &creds)) {
+    for (DWORD i = 0; i < count; i++) {
+      PCREDENTIALW cred = creds[i];
+      char *user = cred->UserName ? g_utf16_to_utf8((const gunichar2 *)cred->UserName, -1, NULL,
+                                                    NULL, NULL)
+                                  : g_strdup("");
+      char *pass = g_strndup((const char *)cred->CredentialBlob, cred->CredentialBlobSize);
+      if (user) {
+        add_login(host, user, pass);
+      }
+      g_free(user);
+      g_free(pass);
+    }
+    CredFree(creds);
+  }
+  g_free(filter);
+}
+
+static int save_credential(const char *host, const char *user, const char *pass) {
+  wchar_t *target = credential_target(host, user);
+  wchar_t *wide_user = (wchar_t *)g_utf8_to_utf16(user, -1, NULL, NULL, NULL);
+  int ok = 0;
+  if (target && wide_user) {
+    CREDENTIALW cred = {0};
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = target;
+    cred.UserName = wide_user;
+    cred.CredentialBlob = (LPBYTE)pass;
+    cred.CredentialBlobSize = (DWORD)strlen(pass);
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    ok = CredWriteW(&cred, 0) != 0;
+  }
+  g_free(target);
+  g_free(wide_user);
+  return ok;
+}
+#endif
+
 static void load_logins(const char *host) {
   free_logins();
   char *path = data_file("logins");
   char *text = NULL;
   if (!g_file_get_contents(path, &text, NULL, NULL)) {
-    g_free(path);
-    return;
+    text = NULL;
   }
   g_free(path);
   char *cursor = text;
@@ -711,6 +788,9 @@ static void load_logins(const char *host) {
     }
   }
   g_free(text);
+#ifdef _WIN32
+  load_credentials(host);
+#else
   GError *error = NULL;
   GList *list = secret_password_search_sync(&k_secret_schema, SECRET_SEARCH_UNLOCK,
                                             NULL, &error, "host", host ? host : "",
@@ -749,6 +829,7 @@ static void load_logins(const char *host) {
   if (list) {
     g_list_free_full(list, g_object_unref);
   }
+#endif
 }
 
 static void fill_login(spider_client_t *client, const char *user, const char *pass) {
@@ -955,17 +1036,29 @@ int spider_should_open_external(const char *url) {
   return 1;
 }
 
-void spider_open_external(const char *url) {
-  if (!url || !url[0]) {
-    return;
+static void open_with_system(const char *target) {
+#ifdef _WIN32
+  wchar_t *wide = (wchar_t *)g_utf8_to_utf16(target, -1, NULL, NULL, NULL);
+  if (!wide || (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL) <= 32) {
+    spider_ui_flash("could not open");
   }
-  char *argv[] = {"xdg-open", (char *)url, NULL};
+  g_free(wide);
+#else
+  char *argv[] = {"xdg-open", (char *)target, NULL};
   GError *error = NULL;
   if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL,
                      &error)) {
     spider_ui_flash(error ? error->message : "could not open");
     g_clear_error(&error);
   }
+#endif
+}
+
+void spider_open_external(const char *url) {
+  if (!url || !url[0]) {
+    return;
+  }
+  open_with_system(url);
 }
 
 void spider_apply_site(spider_client_t *client) {
@@ -1282,7 +1375,8 @@ void spider_page_message(spider_client_t *client, const char *message) {
   }
   if (spider_hints_message(client, message) || spider_caret_message(client, message) ||
       spider_marks_message(client, message) || spider_spawn_message(client, message) ||
-      spider_lua_eval_message(client, message) || spider_statusbar_message(client, message)) {
+      spider_lua_eval_message(client, message) || spider_statusbar_message(client, message) ||
+      spider_settings_page_message(client, message)) {
     return;
   }
   if (g_str_has_prefix(message, "spider:focus ")) {
@@ -1315,6 +1409,9 @@ static void append_file_login(const char *host, const char *user, const char *pa
 static void remove_file_login(const char *host, const char *user);
 
 static int secret_save(const char *host, const char *user, const char *pass) {
+#ifdef _WIN32
+  return save_credential(host, user, pass);
+#else
   GError *error = NULL;
   char *label = g_strdup_printf("spider %s %s", host, user);
   secret_password_store_sync(&k_secret_schema, SECRET_COLLECTION_DEFAULT, label,
@@ -1326,6 +1423,7 @@ static int secret_save(const char *host, const char *user, const char *pass) {
     return 0;
   }
   return 1;
+#endif
 }
 
 int spider_login_decide(const char *const *users, const char *const *passes, int count,
@@ -1652,13 +1750,7 @@ void spider_list_open(void) {
       spider_ui_flash("not finished");
       return;
     }
-    char *argv[] = {"xdg-open", item->path, NULL};
-    GError *error = NULL;
-    if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL,
-                       &error)) {
-      spider_ui_flash(error ? error->message : "could not open");
-      g_clear_error(&error);
-    }
+    open_with_system(item->path);
   }
 }
 

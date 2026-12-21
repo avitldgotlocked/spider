@@ -113,7 +113,7 @@ const char *spider_home_url(void) {
 }
 
 int spider_is_home_url(const char *url) {
-  return url && strstr(url, "home.html") != NULL;
+  return url && (strstr(url, "home.html") != NULL || spider_settings_page_url_is(url));
 }
 
 static int usable_url(const char *url) {
@@ -385,10 +385,6 @@ static void add_match_labeled(const char *value, const char *label) {
   g_matches[g_match_count] = g_strdup(value);
   g_match_labels[g_match_count] = g_strdup(label ? label : value);
   g_match_count++;
-}
-
-static void add_match(const char *text) {
-  add_match_labeled(text, text);
 }
 
 typedef struct {
@@ -701,6 +697,11 @@ static void rebuild_matches(const char *text) {
     add_url_matches(stem, 1, 1);
   } else if (spider_lua_has_completion(command)) {
     spider_lua_complete(command, stem, add_lua_match, NULL);
+  } else if (strcmp(command, "plugin-load") == 0 || strcmp(command, "plugin-unload") == 0 ||
+             strcmp(command, "plugin-reload") == 0) {
+    spider_plugins_complete(stem, add_lua_match, NULL);
+  } else if (strcmp(command, "theme") == 0) {
+    spider_themes_complete(stem, add_lua_match, NULL);
   } else if (strcmp(command, "set") == 0) {
     const char *names[25];
     int n = spider_settings_matching(stem, names, 25);

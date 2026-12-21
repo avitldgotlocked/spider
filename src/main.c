@@ -4,12 +4,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <X11/Xlib.h>
 #include <SDL_ttf.h>
 
 #include "include/cef_api_hash.h"
 #include "include/cef_version.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include "include/cef_sandbox_win.h"
+#else
+#include <X11/Xlib.h>
+#endif
+
+#ifndef SPIDER_VERSION_STRING
+#define SPIDER_VERSION_STRING "unknown"
+#endif
+
+#ifdef _WIN32
+static void attach_console(void) {
+  if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+    freopen("CONOUT$", "w", stdout);
+    freopen("CONOUT$", "w", stderr);
+  }
+}
+#else
 static int x11_error_handler(Display *display, XErrorEvent *event) {
   (void)display;
   fprintf(stderr, "spider: X11 error code %d (request %u)\n",
@@ -22,6 +41,7 @@ static int x11_io_error_handler(Display *display) {
   fprintf(stderr, "spider: X11 connection lost\n");
   return 0;
 }
+#endif
 
 static void set_path_setting(cef_string_t *field, const char *path) {
   cef_string_from_utf8(path, strlen(path), field);
@@ -37,6 +57,7 @@ static void usage(void) {
          "  --help, --version\n");
 }
 
+#ifndef _WIN32
 int spider_sandbox_usable(const char *exe_dir, char *why, size_t why_len) {
   char path[4096];
   snprintf(path, sizeof(path), "%s/chrome-sandbox", exe_dir);
@@ -73,6 +94,7 @@ int spider_sandbox_usable(const char *exe_dir, char *why, size_t why_len) {
   }
   return 1;
 }
+#endif
 
 static void use_basedir(const char *dir) {
   char *abs = g_canonicalize_filename(dir, NULL);
@@ -90,18 +112,17 @@ static void use_basedir(const char *dir) {
   g_free(abs);
 }
 
-int main(int argc, char **argv) {
+static int spider_main(int argc, char **argv, cef_main_args_t *main_args, void *sandbox_info) {
   cef_api_hash(CEF_API_VERSION, 0);
 
-  cef_main_args_t main_args = {0};
-  main_args.argc = argc;
-  main_args.argv = argv;
-
   cef_app_t *app = spider_app_create();
-  int exit_code = cef_execute_process(&main_args, app, NULL);
+  int exit_code = cef_execute_process(main_args, app, sandbox_info);
   if (exit_code >= 0) {
     return exit_code;
   }
+#ifdef _WIN32
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
 
   const char *target = "tab";
   int new_instance = 0;
@@ -114,10 +135,16 @@ int main(int argc, char **argv) {
       continue;
     }
     if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+#ifdef _WIN32
+      attach_console();
+#endif
       usage();
       return 0;
     } else if (strcmp(arg, "--version") == 0) {
-      printf("spider (CEF %s)\n", CEF_VERSION);
+#ifdef _WIN32
+      attach_console();
+#endif
+      printf("spider %s (CEF %s)\n", SPIDER_VERSION_STRING, CEF_VERSION);
       return 0;
     } else if (strcmp(arg, "--new-instance") == 0) {
       new_instance = 1;
@@ -173,11 +200,19 @@ int main(int argc, char **argv) {
   char exe_dir[4096];
   spider_exe_dir(exe_dir, sizeof(exe_dir));
   char locales[4096];
-  snprintf(locales, sizeof(locales), "%s/locales", exe_dir);
+  snprintf(locales, sizeof(locales), "%s" G_DIR_SEPARATOR_S "locales", exe_dir);
 
   const char *cache_root = NULL;
   char cache_buf[4096];
   const char *xdg = getenv("XDG_CACHE_HOME");
+#ifdef _WIN32
+  if (xdg && xdg[0]) {
+    snprintf(cache_buf, sizeof(cache_buf), "%s\\spider", xdg);
+  } else {
+    snprintf(cache_buf, sizeof(cache_buf), "%s\\spider\\browser", g_get_user_data_dir());
+  }
+  cache_root = cache_buf;
+#else
   const char *home = getenv("HOME");
   if (xdg && xdg[0]) {
     snprintf(cache_buf, sizeof(cache_buf), "%s/spider", xdg);
@@ -188,13 +223,21 @@ int main(int argc, char **argv) {
   } else {
     cache_root = "/tmp/spider";
   }
+#endif
   char cache_path[4096];
-  snprintf(cache_path, sizeof(cache_path), "%s/cache", cache_root);
+  snprintf(cache_path, sizeof(cache_path), "%s" G_DIR_SEPARATOR_S "cache", cache_root);
   g_mkdir_with_parents(cache_path, 0700);
 
   cef_settings_t settings = {0};
   settings.size = sizeof(settings);
   int sandbox = !no_sandbox && spider_setting_bool("sandbox", NULL);
+#ifdef _WIN32
+  if (sandbox && !sandbox_info) {
+    spider_message(SPIDER_MSG_WARNING,
+                   "running without the sandbox: start spider.exe, not spider.dll directly");
+    sandbox = 0;
+  }
+#else
   if (sandbox) {
     char why[512] = "";
     if (!spider_sandbox_usable(exe_dir, why, sizeof(why))) {
@@ -203,6 +246,7 @@ int main(int argc, char **argv) {
       sandbox = 0;
     }
   }
+#endif
   settings.no_sandbox = sandbox ? 0 : 1;
   settings.persist_session_cookies = 1;
   settings.external_message_pump = 1;
@@ -217,7 +261,7 @@ int main(int argc, char **argv) {
     set_path_setting(&settings.user_agent, user_agent);
   }
 
-  if (!cef_initialize(&main_args, &settings, app, NULL)) {
+  if (!cef_initialize(main_args, &settings, app, sandbox ? sandbox_info : NULL)) {
     fprintf(stderr, "spider: cef_initialize failed\n");
     spider_ipc_stop();
     return 1;
@@ -228,8 +272,10 @@ int main(int argc, char **argv) {
   cef_string_clear(&settings.cache_path);
   cef_string_clear(&settings.user_agent);
 
+#ifndef _WIN32
   XSetErrorHandler(x11_error_handler);
   XSetIOErrorHandler(x11_io_error_handler);
+#endif
 
   spider_ui_create();
   spider_pump_arm();
@@ -243,3 +289,34 @@ int main(int argc, char **argv) {
   SDL_Quit();
   return 0;
 }
+
+#ifdef _WIN32
+int RunWinMain(HINSTANCE instance, LPWSTR command_line, int show, void *sandbox_info,
+               cef_version_info_t *version_info) {
+  (void)command_line, (void)show, (void)version_info;
+  int argc = 0;
+  wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+  char **argv = g_new0(char *, argc + 1);
+  for (int i = 0; wide && i < argc; i++) {
+    argv[i] = g_utf16_to_utf8((const gunichar2 *)wide[i], -1, NULL, NULL, NULL);
+    if (!argv[i]) {
+      argv[i] = g_strdup("");
+    }
+  }
+  if (wide) {
+    LocalFree(wide);
+  }
+  SDL_SetMainReady();
+  cef_main_args_t main_args = {instance};
+  int code = spider_main(argc, argv, &main_args, sandbox_info);
+  g_strfreev(argv);
+  return code;
+}
+#else
+int main(int argc, char **argv) {
+  cef_main_args_t main_args = {0};
+  main_args.argc = argc;
+  main_args.argv = argv;
+  return spider_main(argc, argv, &main_args, NULL);
+}
+#endif

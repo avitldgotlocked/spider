@@ -1,5 +1,10 @@
 #include "spider.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +87,7 @@ double spider_ui_scale(void) {
 }
 
 static void font_cache_clear(void);
+static void text_cache_clear(void);
 
 static void rescale(void) {
   g_scale = 0;
@@ -238,7 +244,7 @@ void spider_ui_page_rect(int *x, int *y, int *w, int *h) {
   }
 }
 
-unsigned long spider_ui_native_window(void) {
+uintptr_t spider_ui_native_window(void) {
   if (!g_ui.window) {
     return 0;
   }
@@ -247,9 +253,15 @@ unsigned long spider_ui_native_window(void) {
   if (!SDL_GetWindowWMInfo(g_ui.window, &info)) {
     return 0;
   }
-  if (info.subsystem == SDL_SYSWM_X11) {
-    return (unsigned long)info.info.x11.window;
+#ifdef _WIN32
+  if (info.subsystem == SDL_SYSWM_WINDOWS) {
+    return (uintptr_t)info.info.win.window;
   }
+#else
+  if (info.subsystem == SDL_SYSWM_X11) {
+    return (uintptr_t)info.info.x11.window;
+  }
+#endif
   return 0;
 }
 
@@ -335,16 +347,30 @@ static TTF_Font *open_font_spec(const char *path, int size) {
   if (font) {
     return font;
   }
+#ifdef _WIN32
+  const char *windir = g_getenv("WINDIR");
+  char *consolas = g_build_filename(windir ? windir : "C:\\Windows", "Fonts", "consola.ttf", NULL);
+  char *courier = g_build_filename(windir ? windir : "C:\\Windows", "Fonts", "cour.ttf", NULL);
+  char exe_dir[4096];
+  spider_exe_dir(exe_dir, sizeof(exe_dir));
+  char *bundled = g_build_filename(exe_dir, "fonts", "DejaVuSansMono.ttf", NULL);
+  const char *fallbacks[] = {consolas, bundled, courier, NULL};
+#else
   const char *fallbacks[] = {"/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+                             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
                              "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+                             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
                              "/usr/share/fonts/dejavu/DejaVuSansMono.ttf", NULL};
-  for (int i = 0; fallbacks[i]; i++) {
+#endif
+  for (int i = 0; fallbacks[i] && !font; i++) {
     font = TTF_OpenFont(fallbacks[i], size);
-    if (font) {
-      return font;
-    }
   }
-  return NULL;
+#ifdef _WIN32
+  g_free(consolas);
+  g_free(bundled);
+  g_free(courier);
+#endif
+  return font;
 }
 
 typedef enum { FONT_DEFAULT = 0, FONT_TABS, FONT_STATUS, FONT_PANEL, FONT_COUNT } font_el_t;
@@ -366,6 +392,7 @@ static void font_cache_clear(void) {
   }
   g_hash_table_remove_all(g_fonts);
   g_font = NULL;
+  text_cache_clear();
 }
 
 static TTF_Font *font_for(font_el_t el) {
@@ -431,23 +458,97 @@ static int text_y(int bar_y, int bar_h) {
   return y < bar_y ? bar_y : y;
 }
 
+typedef struct {
+  SDL_Texture *texture;
+  int w;
+  int h;
+  guint64 used;
+} text_entry_t;
+
+static GHashTable *g_text_cache = NULL;
+static guint64 g_paint_frame = 0;
+
+static void text_entry_free(gpointer data) {
+  text_entry_t *entry = data;
+  if (entry->texture) {
+    SDL_DestroyTexture(entry->texture);
+  }
+  g_free(entry);
+}
+
+static void text_cache_clear(void) {
+  if (g_text_cache) {
+    g_hash_table_remove_all(g_text_cache);
+  }
+}
+
+static void text_cache_trim(void) {
+  if (!g_text_cache || g_paint_frame % 64 != 0) {
+    return;
+  }
+  GHashTableIter iter;
+  gpointer key;
+  gpointer value;
+  g_hash_table_iter_init(&iter, g_text_cache);
+  while (g_hash_table_iter_next(&iter, &key, &value)) {
+    if (((text_entry_t *)value)->used + 64 < g_paint_frame) {
+      g_hash_table_iter_remove(&iter);
+    }
+  }
+}
+
+static char *fit_text(const char *text, int max_w) {
+  char *shown = g_strdup(text);
+  int width = 0;
+  TTF_SizeUTF8(g_font, shown, &width, NULL);
+  while (width > max_w && g_utf8_strlen(shown, -1) > 1) {
+    char *end = g_utf8_offset_to_pointer(shown, g_utf8_strlen(shown, -1) - 1);
+    *end = '\0';
+    char *dotted = g_strdup_printf("%s...", shown);
+    TTF_SizeUTF8(g_font, dotted, &width, NULL);
+    if (width <= max_w) {
+      g_free(shown);
+      return dotted;
+    }
+    g_free(dotted);
+  }
+  return shown;
+}
+
+static void blit_text(int x, int y, const char *text, uint32_t c, int max_w) {
+  if (!g_text_cache) {
+    g_text_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, text_entry_free);
+  }
+  char *key = g_strdup_printf("%p\x1f%08x\x1f%d\x1f%s", (void *)g_font, c, max_w, text);
+  text_entry_t *entry = g_hash_table_lookup(g_text_cache, key);
+  if (!entry) {
+    entry = g_new0(text_entry_t, 1);
+    SDL_Color color = {(Uint8)(c >> 24), (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c};
+    char *shown = max_w > 0 ? fit_text(text, max_w) : g_strdup(text);
+    SDL_Surface *surface = TTF_RenderUTF8_Blended(g_font, shown, color);
+    if (surface) {
+      entry->texture = SDL_CreateTextureFromSurface(g_ui.renderer, surface);
+      entry->w = surface->w;
+      entry->h = surface->h;
+      SDL_FreeSurface(surface);
+    }
+    g_free(shown);
+    g_hash_table_insert(g_text_cache, key, entry);
+    key = NULL;
+  }
+  g_free(key);
+  entry->used = g_paint_frame;
+  if (entry->texture) {
+    SDL_Rect dest = {x, y, entry->w, entry->h};
+    SDL_RenderCopy(g_ui.renderer, entry->texture, NULL, &dest);
+  }
+}
+
 static void draw_text(int x, int y, const char *text, const char *color_name) {
   if (!g_font || !text || !text[0] || !g_ui.renderer) {
     return;
   }
-  uint32_t c = spider_setting_color(color_name);
-  SDL_Color color = {(Uint8)(c >> 24), (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c};
-  SDL_Surface *surface = TTF_RenderUTF8_Blended(g_font, text, color);
-  if (!surface) {
-    return;
-  }
-  SDL_Texture *texture = SDL_CreateTextureFromSurface(g_ui.renderer, surface);
-  if (texture) {
-    SDL_Rect dest = {x, y, surface->w, surface->h};
-    SDL_RenderCopy(g_ui.renderer, texture, NULL, &dest);
-    SDL_DestroyTexture(texture);
-  }
-  SDL_FreeSurface(surface);
+  blit_text(x, y, text, spider_setting_color(color_name), 0);
 }
 
 static void draw_text_fit(int x, int y, int max_w, const char *text, const char *color_name) {
@@ -482,33 +583,7 @@ static void draw_text_rgba(int x, int y, int max_w, const char *text, uint32_t c
   if (!g_font || !text || !text[0] || !g_ui.renderer || max_w <= 8) {
     return;
   }
-  SDL_Color color = {(Uint8)(c >> 24), (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c};
-  char *shown = g_strdup(text);
-  int width = 0;
-  TTF_SizeUTF8(g_font, shown, &width, NULL);
-  while (width > max_w && g_utf8_strlen(shown, -1) > 1) {
-    char *end = g_utf8_offset_to_pointer(shown, g_utf8_strlen(shown, -1) - 1);
-    *end = '\0';
-    char *dotted = g_strdup_printf("%s...", shown);
-    TTF_SizeUTF8(g_font, dotted, &width, NULL);
-    if (width <= max_w) {
-      g_free(shown);
-      shown = dotted;
-      break;
-    }
-    g_free(dotted);
-  }
-  SDL_Surface *surface = TTF_RenderUTF8_Blended(g_font, shown, color);
-  if (surface) {
-    SDL_Texture *texture = SDL_CreateTextureFromSurface(g_ui.renderer, surface);
-    if (texture) {
-      SDL_Rect dest = {x, y, surface->w, surface->h};
-      SDL_RenderCopy(g_ui.renderer, texture, NULL, &dest);
-      SDL_DestroyTexture(texture);
-    }
-    SDL_FreeSurface(surface);
-  }
-  g_free(shown);
+  blit_text(x, y, text, c, max_w);
 }
 
 static int tab_width(int count, int window_w) {
@@ -657,12 +732,14 @@ static void permission_finish(int accept) {
 
 static void apply_title(void) {
   spider_client_t *active = spider_tab_active();
-  const char *title = "spider";
-  if (active && active->title && active->title[0]) {
-    title = active->title;
-  }
   if (g_ui.window) {
-    SDL_SetWindowTitle(g_ui.window, title);
+    if (active && active->title && active->title[0] && strcmp(active->title, "spider") != 0) {
+      char *title = g_strdup_printf("%s - spider", active->title);
+      SDL_SetWindowTitle(g_ui.window, title);
+      g_free(title);
+    } else {
+      SDL_SetWindowTitle(g_ui.window, "spider");
+    }
   }
 }
 
@@ -1468,14 +1545,95 @@ void spider_ui_select_tab(spider_client_t *client) {
   }
 }
 
+static struct {
+  int on;
+  Uint64 since;
+  int loops;
+  int paints;
+  Uint64 paint_ticks;
+  int uploads;
+  Uint64 upload_ticks;
+  long long upload_px;
+  int pumps;
+  Uint64 pump_ticks;
+  Uint64 wait_ticks;
+  Uint64 input_at;
+  int latencies;
+  Uint64 latency_ticks;
+  Uint64 latency_max;
+} g_perf;
+
+static double perf_ms(Uint64 ticks) {
+  return ticks * 1000.0 / (double)SDL_GetPerformanceFrequency();
+}
+
+void spider_perf_toggle(void) {
+  int on = !g_perf.on;
+  memset(&g_perf, 0, sizeof(g_perf));
+  g_perf.on = on;
+  g_perf.since = SDL_GetPerformanceCounter();
+  spider_ui_flash(on ? "perf: logging to :messages every 2 s" : "perf: off");
+}
+
+void spider_perf_pump(Uint64 ticks) {
+  if (g_perf.on) {
+    g_perf.pumps++;
+    g_perf.pump_ticks += ticks;
+  }
+}
+
+static void perf_report(void) {
+  Uint64 now = SDL_GetPerformanceCounter();
+  double total = perf_ms(now - g_perf.since);
+  if (!g_perf.on || total < 2000) {
+    return;
+  }
+  SDL_RendererInfo info = {0};
+  if (g_ui.renderer) {
+    SDL_GetRendererInfo(g_ui.renderer, &info);
+  }
+  int ww = 0;
+  int wh = 0;
+  int pw = 0;
+  int ph = 0;
+  if (g_ui.window) {
+    SDL_GetWindowSize(g_ui.window, &ww, &wh);
+  }
+  if (g_ui.renderer) {
+    SDL_GetRendererOutputSize(g_ui.renderer, &pw, &ph);
+  }
+  double secs = total / 1000.0;
+  spider_message(SPIDER_MSG_INFO,
+                 "perf: %.0f loops/s, %.0f paints/s (avg %.1f ms), %.0f page frames/s "
+                 "(avg %.1f ms, %.0f kpx each), input to page frame avg %.0f ms max %.0f ms (%d), "
+                 "CEF pump %.0f calls/s using %.0f%%, waiting %.0f%%, "
+                 "renderer %s, window %dx%d (output %dx%d), scale %.2f",
+                 g_perf.loops / secs, g_perf.paints / secs,
+                 g_perf.paints ? perf_ms(g_perf.paint_ticks) / g_perf.paints : 0.0,
+                 g_perf.uploads / secs,
+                 g_perf.uploads ? perf_ms(g_perf.upload_ticks) / g_perf.uploads : 0.0,
+                 g_perf.uploads ? g_perf.upload_px / 1000.0 / g_perf.uploads : 0.0,
+                 g_perf.latencies ? perf_ms(g_perf.latency_ticks) / g_perf.latencies : 0.0,
+                 perf_ms(g_perf.latency_max), g_perf.latencies,
+                 g_perf.pumps / secs, perf_ms(g_perf.pump_ticks) * 100.0 / total,
+                 perf_ms(g_perf.wait_ticks) * 100.0 / total, info.name ? info.name : "?", ww, wh, pw,
+                 ph, spider_ui_scale());
+  int on = g_perf.on;
+  memset(&g_perf, 0, sizeof(g_perf));
+  g_perf.on = on;
+  g_perf.since = now;
+}
+
 void spider_ui_update_page(spider_client_t *client, int popup, const void *buffer,
-                           int width, int height) {
+                           int width, int height, const cef_rect_t *dirty, size_t dirty_count) {
   if (!client || !buffer || width <= 0 || height <= 0 || !g_ui.renderer) {
     return;
   }
+  Uint64 start = g_perf.on ? SDL_GetPerformanceCounter() : 0;
   SDL_Texture **slot = popup ? &client->popup : &client->page;
   int *pw = popup ? &client->popup_w : &client->page_w;
   int *ph = popup ? &client->popup_h : &client->page_h;
+  int full = 0;
   if (!*slot || *pw != width || *ph != height) {
     if (*slot) {
       SDL_DestroyTexture(*slot);
@@ -1487,22 +1645,49 @@ void spider_ui_update_page(spider_client_t *client, int popup, const void *buffe
     }
     *pw = width;
     *ph = height;
+    full = 1;
   }
   if (!*slot) {
     return;
   }
-  void *pixels = NULL;
-  int pitch = 0;
-  if (SDL_LockTexture(*slot, NULL, &pixels, &pitch) != 0) {
-    return;
+  SDL_Rect area = {0, 0, width, height};
+  if (!full && dirty && dirty_count > 0) {
+    int x0 = width;
+    int y0 = height;
+    int x1 = 0;
+    int y1 = 0;
+    for (size_t i = 0; i < dirty_count; i++) {
+      x0 = MIN(x0, dirty[i].x);
+      y0 = MIN(y0, dirty[i].y);
+      x1 = MAX(x1, dirty[i].x + dirty[i].width);
+      y1 = MAX(y1, dirty[i].y + dirty[i].height);
+    }
+    x0 = CLAMP(x0, 0, width);
+    y0 = CLAMP(y0, 0, height);
+    x1 = CLAMP(x1, 0, width);
+    y1 = CLAMP(y1, 0, height);
+    if (x1 <= x0 || y1 <= y0) {
+      return;
+    }
+    area = (SDL_Rect){x0, y0, x1 - x0, y1 - y0};
   }
-  const uint8_t *src = buffer;
-  uint8_t *dst = pixels;
-  int row = width * 4;
-  for (int y = 0; y < height; y++) {
-    memcpy(dst + y * pitch, src + y * row, (size_t)row);
+  const uint8_t *src = (const uint8_t *)buffer + ((size_t)area.y * width + area.x) * 4;
+  SDL_UpdateTexture(*slot, &area, src, width * 4);
+  if (g_perf.on) {
+    Uint64 now = SDL_GetPerformanceCounter();
+    g_perf.uploads++;
+    g_perf.upload_px += (long long)area.w * area.h;
+    g_perf.upload_ticks += now - start;
+    if (g_perf.input_at && !popup) {
+      Uint64 latency = now - g_perf.input_at;
+      g_perf.latencies++;
+      g_perf.latency_ticks += latency;
+      if (latency > g_perf.latency_max) {
+        g_perf.latency_max = latency;
+      }
+      g_perf.input_at = 0;
+    }
   }
-  SDL_UnlockTexture(*slot);
 }
 
 void spider_ui_accelerated_paint(spider_client_t *client, int popup,
@@ -1993,6 +2178,7 @@ static void paint(void) {
   if (!g_ui.renderer) {
     return;
   }
+  g_paint_frame++;
   spider_layout_t layout;
   current_layout(&layout);
   theme_draw_color("colors.page.bg");
@@ -2001,8 +2187,14 @@ static void paint(void) {
   paint_progress(&layout);
   spider_client_t *active = spider_tab_active();
   if (active && active->page) {
-    SDL_Rect dest = {0, layout.page_y, layout.width, layout.page_h};
-    SDL_RenderCopy(g_ui.renderer, active->page, NULL, &dest);
+    int tex_w = 0;
+    int tex_h = 0;
+    SDL_QueryTexture(active->page, NULL, NULL, &tex_w, &tex_h);
+    int draw_w = tex_w < layout.width ? tex_w : layout.width;
+    int draw_h = tex_h < layout.page_h ? tex_h : layout.page_h;
+    SDL_Rect src = {0, 0, draw_w, draw_h};
+    SDL_Rect dest = {0, layout.page_y, draw_w, draw_h};
+    SDL_RenderCopy(g_ui.renderer, active->page, &src, &dest);
     if (active->popup_visible && active->popup) {
       SDL_Rect pop = {scaled(active->popup_x), layout.page_y + scaled(active->popup_y),
                       active->popup_w, active->popup_h};
@@ -2016,6 +2208,7 @@ static void paint(void) {
   paint_permission(&layout);
   paint_menu(&layout);
   SDL_RenderPresent(g_ui.renderer);
+  text_cache_trim();
 }
 
 static int page_typing(void) {
@@ -2192,7 +2385,18 @@ static void handle_wheel(int x, int y, int dx, int dy) {
   host->base.release(&host->base);
 }
 
+static void perf_note_input(const SDL_Event *event) {
+  if (!g_perf.on || g_perf.input_at) {
+    return;
+  }
+  if (event->type == SDL_KEYDOWN || event->type == SDL_MOUSEBUTTONDOWN ||
+      event->type == SDL_MOUSEWHEEL || event->type == SDL_TEXTINPUT) {
+    g_perf.input_at = SDL_GetPerformanceCounter();
+  }
+}
+
 static void handle_event(const SDL_Event *event) {
+  perf_note_input(event);
   switch (event->type) {
     case SDL_QUIT:
       spider_request_quit();
@@ -2280,6 +2484,10 @@ void spider_ui_create(void) {
     return;
   }
   SDL_SetWindowOpacity(g_ui.window, 1.0f);
+  const char *driver = spider_setting_get("ui.renderer", NULL);
+  if (driver && driver[0] && strcmp(driver, "auto") != 0 && !spider_gpu_requested()) {
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, driver);
+  }
   g_ui.renderer = SDL_CreateRenderer(g_ui.window, -1, SDL_RENDERER_ACCELERATED);
   if (!g_ui.renderer) {
     g_ui.renderer = SDL_CreateRenderer(g_ui.window, -1, 0);
@@ -2288,6 +2496,10 @@ void spider_ui_create(void) {
     fprintf(stderr, "spider: SDL_CreateRenderer: %s\n", SDL_GetError());
     return;
   }
+  SDL_RendererInfo renderer_info = {0};
+  SDL_GetRendererInfo(g_ui.renderer, &renderer_info);
+  spider_message(SPIDER_MSG_INFO, "drawing with SDL's %s renderer",
+                 renderer_info.name ? renderer_info.name : "unknown");
   spider_gpu_init(g_ui.renderer);
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
   g_font = open_font();
@@ -2307,15 +2519,50 @@ void spider_ui_create(void) {
 }
 
 void spider_ui_run(void) {
+#ifdef _WIN32
+  timeBeginPeriod(1);
+#endif
+  int dirty = 1;
+  Uint64 last_paint = 0;
   while (g_ui.running) {
     SDL_Event event;
-    while (SDL_PollEvent(&event)) {
-      handle_event(&event);
+    int wait = g_main_context_pending(NULL) ? 0 : 4;
+    Uint64 wait_start = g_perf.on ? SDL_GetPerformanceCounter() : 0;
+    int got = SDL_WaitEventTimeout(&event, wait);
+    if (g_perf.on) {
+      g_perf.wait_ticks += SDL_GetPerformanceCounter() - wait_start;
+      g_perf.loops++;
     }
-    g_main_context_iteration(NULL, FALSE);
-    paint();
-    SDL_Delay(8);
+    if (got) {
+      handle_event(&event);
+      while (SDL_PollEvent(&event)) {
+        handle_event(&event);
+      }
+      dirty = 1;
+    }
+    Uint64 start = SDL_GetTicks64();
+    while (g_main_context_iteration(NULL, FALSE)) {
+      dirty = 1;
+      if (SDL_GetTicks64() - start > 12) {
+        break;
+      }
+    }
+    Uint64 now = SDL_GetTicks64();
+    if ((dirty && now - last_paint >= 16) || now - last_paint >= 250) {
+      Uint64 paint_start = g_perf.on ? SDL_GetPerformanceCounter() : 0;
+      paint();
+      if (g_perf.on) {
+        g_perf.paints++;
+        g_perf.paint_ticks += SDL_GetPerformanceCounter() - paint_start;
+      }
+      last_paint = now;
+      dirty = 0;
+    }
+    perf_report();
   }
+#ifdef _WIN32
+  timeEndPeriod(1);
+#endif
 }
 
 void spider_ui_quit(void) {

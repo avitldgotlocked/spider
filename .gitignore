@@ -1,5 +1,6 @@
 third_party/
 build/
+build-win/
 tests/
 compile_commands.json
 *.o
@@ -17,3 +18,4 @@ libGLESv2.so
 libvk_swiftshader.so
 libvulkan.so.1
 chrome-sandbox
+dist/

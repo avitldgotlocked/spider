@@ -25,11 +25,24 @@ spider stays out of your way: tabs, status bar, and the page. Inspired by dwb an
 - **Remembers what matters:** your tabs, bookmarks, quick marks and a searchable history.
 - **Passwords kept in your system keyring**, filled in with one key.
 - **Write in your own editor:** press <kbd>Ctrl</kbd>+<kbd>e</kbd> in any text box.
-- **Make it yours:** keys, colors, fonts, the tab bar and the status line are all yours to change, and Lua plugins can add whatever's missing. Your qutebrowser userscripts work too.
+- **Make it yours:** keys, colors, fonts, the tab bar and the status line are all yours to change, theme files restyle it all at once, and Lua plugins can add whatever's missing. Your qutebrowser userscripts work too.
+- **Runs on Linux and Windows.**
 
 ## Install
 
-spider runs on Linux and is installed from source for now. First, install what it needs to build.
+spider runs on Linux and Windows. Download the package for your system from the [releases page](https://github.com/avitldgotlocked/spider/releases):
+
+- **Debian and Ubuntu:** the `.deb`. 
+- **Fedora:** the `.rpm`. 
+- **Windows 10 and 11:** the setup `.exe`. 
+
+You can find these in the [releases section](https://sourceror.xyz/avitld/spider/releases/latest)
+
+On Windows, your configuration, `init.lua`, plugins and themes live in `%LOCALAPPDATA%\spider\`.
+
+### Compiling from source
+
+On Linux, first install what spider needs to build.
 
 **Fedora:**
 
@@ -57,7 +70,7 @@ make
 sudo make install
 ```
 
-The first build downloads Chromium's engine (about 340 MB), so give it a few minutes. Uninstalling and making spider your default browser are covered on the [install page](https://spider.avitld.xyz/install/).
+The first build downloads Chromium's engine (about 340 MB) and [LuaKit](https://sourceror.xyz/avitld/LuaKit), the Lua runtime spider's plugins and themes run on, so give it a few minutes. Uninstalling and making spider your default browser are covered on the [install page](https://spider.avitld.xyz/install/).
 
 ## Getting started
 
@@ -71,10 +84,17 @@ Start `spider`, then:
 | <kbd>Tab</kbd>, <kbd>w</kbd>, <kbd>u</kbd> | Next tab, close a tab, bring it back |
 | <kbd>/</kbd> | Find on the page |
 | <kbd>:</kbd> | Run a command |
+| `:settings` | Change settings, search engines, plugins and themes on one page |
 | <kbd>?</kbd> | Show every key |
 
 The [guide to using spider](https://spider.avitld.xyz/usage/) covers the rest, and [Configuring](https://spider.avitld.xyz/configuring/) and [Extending](https://spider.avitld.xyz/extending/) show how to make it your own.
 
+## Built with
+
+- [CEF](https://bitbucket.org/chromiumembedded/cef), which brings Chromium's engine, renders the pages.
+- [LuaKit](https://sourceror.xyz/avitld/LuaKit), a small library for embedding Lua in C programs, runs spider's configuration, plugins and themes: it loads plugins with their versions and requirements, can unload one cleanly, and merges theme files.
+- [SDL2](https://www.libsdl.org/) and SDL2_ttf draw the tab bar, status bar and prompts, and [GLib](https://docs.gtk.org/glib/) drives the event loop.
+
 ## License
 
-spider is free software. CEF and Chromium are distributed under their own licenses, installed alongside spider in `/opt/spider/licenses/`.
+spider is free software under the [BSD 2-Clause License](LICENSE). CEF, Chromium and the other bundled libraries are distributed under their own licenses, installed alongside spider in `licenses/` (`/opt/spider/licenses/` on Linux, `Program Files\spider\licenses` on Windows).

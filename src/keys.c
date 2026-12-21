@@ -20,6 +20,8 @@ enum {
   SPIDER_VK_HOME = 0x24,
   SPIDER_VK_INSERT = 0x2D,
   SPIDER_VK_DELETE = 0x2E,
+  SPIDER_VK_F1 = 0x70,
+  SPIDER_VK_F12 = 0x7B,
   SPIDER_VK_NUMPAD0 = 0x60,
   SPIDER_VK_ADD = 0x6B,
   SPIDER_VK_SUBTRACT = 0x6D,
@@ -74,7 +76,11 @@ int spider_key_token(const cef_key_event_t *event, char *out, size_t out_len) {
   int alt = alt_down(event);
   const char *name = NULL;
   char letter[4];
-  if (key == SPIDER_VK_ESCAPE) {
+  char fkey[8];
+  if (key >= SPIDER_VK_F1 && key <= SPIDER_VK_F12 && !event->character) {
+    snprintf(fkey, sizeof(fkey), "f%d", key - SPIDER_VK_F1 + 1);
+    name = fkey;
+  } else if (key == SPIDER_VK_ESCAPE) {
     name = "escape";
   } else if (key == SPIDER_VK_TAB) {
     name = "tab";
@@ -543,6 +549,20 @@ int spider_map_sdl_key(int scancode, int keycode, uint16_t mod, int repeat,
       break;
     case SDLK_INSERT:
       out->windows_key_code = SPIDER_VK_INSERT;
+      break;
+    case SDLK_F1:
+    case SDLK_F2:
+    case SDLK_F3:
+    case SDLK_F4:
+    case SDLK_F5:
+    case SDLK_F6:
+    case SDLK_F7:
+    case SDLK_F8:
+    case SDLK_F9:
+    case SDLK_F10:
+    case SDLK_F11:
+    case SDLK_F12:
+      out->windows_key_code = SPIDER_VK_F1 + (int)(keycode - SDLK_F1);
       break;
     case SDLK_DELETE:
       out->windows_key_code = SPIDER_VK_DELETE;

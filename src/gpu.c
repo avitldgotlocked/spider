@@ -1,5 +1,34 @@
 #include "spider.h"
 
+#ifdef _WIN32
+
+int spider_gpu_requested(void) {
+  return 0;
+}
+
+void spider_gpu_prepare_sdl(void) {
+}
+
+int spider_gpu_init(SDL_Renderer *renderer) {
+  (void)renderer;
+  if (spider_setting_bool("gpu", NULL)) {
+    spider_message(SPIDER_MSG_WARNING, "gpu: shared-texture painting is Linux-only for now");
+  }
+  return 0;
+}
+
+int spider_gpu_ready(void) {
+  return 0;
+}
+
+int spider_gpu_paint(SDL_Renderer *renderer, SDL_Texture **slot, int *slot_w, int *slot_h,
+                     const cef_accelerated_paint_info_t *info) {
+  (void)renderer, (void)slot, (void)slot_w, (void)slot_h, (void)info;
+  return 0;
+}
+
+#else
+
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
@@ -217,3 +246,5 @@ int spider_gpu_paint(SDL_Renderer *renderer, SDL_Texture **slot, int *slot_w, in
   }
   return 1;
 }
+
+#endif

@@ -48,6 +48,8 @@ static void client_try_free(spider_client_t *self) {
   free(self->url);
   free(self->label);
   free(self->pending_url);
+  g_free(self->load_error_text);
+  g_free(self->load_error_url);
   free(self->favicon_url);
   if (self->favicon) {
     SDL_DestroyTexture(self->favicon);
@@ -831,6 +833,24 @@ static void CEF_CALLBACK on_loading_state_change(cef_load_handler_t *self,
   }
 }
 
+static void CEF_CALLBACK on_load_error(cef_load_handler_t *self, cef_browser_t *browser,
+                                       cef_frame_t *frame, cef_errorcode_t code,
+                                       const cef_string_t *text, const cef_string_t *url) {
+  (void)browser;
+  spider_client_t *client = SPIDER_FROM(self, load);
+  if (code == ERR_ABORTED || !frame || (frame->is_main && !frame->is_main(frame))) {
+    return;
+  }
+  g_free(client->load_error_text);
+  g_free(client->load_error_url);
+  client->load_error = (int)code;
+  client->load_error_text = spider_cef_to_utf8(text);
+  client->load_error_url = spider_cef_to_utf8(url);
+  if (client->load_error_url[0]) {
+    spider_tab_set_url(client, client->load_error_url);
+  }
+}
+
 static void CEF_CALLBACK on_load_end(cef_load_handler_t *self,
                                      cef_browser_t *browser,
                                      cef_frame_t *frame,
@@ -839,6 +859,21 @@ static void CEF_CALLBACK on_load_end(cef_load_handler_t *self,
   (void)http_status_code;
   spider_client_t *client = SPIDER_FROM(self, load);
   if (frame && frame->is_main && !frame->is_main(frame)) {
+    return;
+  }
+  if (client->load_error) {
+    char *script = spider_error_page_script(client->load_error, client->load_error_text,
+                                            client->load_error_url);
+    if (frame && frame->execute_java_script) {
+      cef_string_t code = spider_cef_string(script);
+      cef_string_t where = spider_cef_string("spider://error");
+      frame->execute_java_script(frame, &code, &where, 0);
+      cef_string_clear(&code);
+      cef_string_clear(&where);
+    }
+    g_free(script);
+    client->load_error = 0;
+    spider_lua_emit("load_finished", client, client->url, NULL);
     return;
   }
   if (!client->is_private) {
@@ -1019,10 +1054,9 @@ static void CEF_CALLBACK on_paint(cef_render_handler_t *self, cef_browser_t *bro
                                   const cef_rect_t *dirtyRects, const void *buffer,
                                   int width, int height) {
   (void)browser;
-  (void)dirtyRectsCount;
-  (void)dirtyRects;
   spider_client_t *client = SPIDER_FROM(self, render);
-  spider_ui_update_page(client, type == PET_POPUP, buffer, width, height);
+  spider_ui_update_page(client, type == PET_POPUP, buffer, width, height, dirtyRects,
+                        dirtyRectsCount);
 }
 
 static void CEF_CALLBACK on_accelerated_paint(cef_render_handler_t *self, cef_browser_t *browser,
@@ -1093,6 +1127,7 @@ spider_client_t *spider_client_create(void) {
             load_release, load_has_one_ref, load_has_at_least_one_ref);
   client->load.on_loading_state_change = on_loading_state_change;
   client->load.on_load_end = on_load_end;
+  client->load.on_load_error = on_load_error;
 
   init_base(&client->keyboard.base, sizeof(cef_keyboard_handler_t),
             keyboard_add_ref, keyboard_release, keyboard_has_one_ref,
@@ -1172,7 +1207,9 @@ static void run_cef_work(void) {
     return;
   }
   g_in_pump = 1;
+  Uint64 start = SDL_GetPerformanceCounter();
   cef_do_message_loop_work();
+  spider_perf_pump(SDL_GetPerformanceCounter() - start);
   g_in_pump = 0;
 }
 
@@ -1238,6 +1275,17 @@ static void CEF_CALLBACK on_before_command_line(
   if (!command_line || !command_line->append_switch_with_value) {
     return;
   }
+#ifdef _WIN32
+  cef_string_t occluded = spider_cef_string("disable-backgrounding-occluded-windows");
+  command_line->append_switch(command_line, &occluded);
+  cef_string_clear(&occluded);
+  cef_string_t compositing = spider_cef_string("disable-gpu-compositing");
+  command_line->append_switch(command_line, &compositing);
+  cef_string_clear(&compositing);
+  cef_string_t features = spider_cef_string("disable-features");
+  cef_string_t blocked = spider_cef_string(
+      "KeyboardLock,SystemKeyboardLock,KeyboardLockPrompt,FedCm,CalculateNativeWinOcclusion");
+#else
   cef_string_t name = spider_cef_string("ozone-platform");
   cef_string_t value = spider_cef_string("x11");
   command_line->append_switch_with_value(command_line, &name, &value);
@@ -1246,6 +1294,7 @@ static void CEF_CALLBACK on_before_command_line(
   cef_string_t features = spider_cef_string("disable-features");
   cef_string_t blocked =
       spider_cef_string("KeyboardLock,SystemKeyboardLock,KeyboardLockPrompt,FedCm");
+#endif
   command_line->append_switch_with_value(command_line, &features, &blocked);
   cef_string_clear(&features);
   cef_string_clear(&blocked);

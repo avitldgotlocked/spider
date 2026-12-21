@@ -10,6 +10,7 @@ typedef struct {
   char *command;
   char *help;
   int saved;
+  char *owner;
 } spider_bind_t;
 
 #define N SPIDER_BIND_NORMAL
@@ -55,6 +56,8 @@ static const spider_bind_t k_defaults[] = {
     {N, (char *)"?", (char *)"help", (char *)"Show or hide this list."},
     {N, (char *)"escape", (char *)"stop", (char *)"Stop loading and leave the current mode."},
     {N, (char *)"ctrl-q", (char *)"quit", (char *)"Quit."},
+    {N, (char *)"ctrl-c", (char *)"copy", (char *)"Copy the selected text."},
+    {N, (char *)"ctrl-v", (char *)"paste", (char *)"Paste."},
 
     {C, (char *)"h", (char *)"caret-move left character", (char *)"Left."},
     {C, (char *)"l", (char *)"caret-move right character", (char *)"Right."},
@@ -82,6 +85,7 @@ static const spider_bind_t k_defaults[] = {
     {C, (char *)"Y", (char *)"caret-yank primary", (char *)"Copy the selection to the primary selection."},
     {C, (char *)"return", (char *)"caret-follow", (char *)"Follow the selected link."},
     {C, (char *)"escape", (char *)"stop", (char *)"Leave caret mode."},
+    {C, (char *)"ctrl-c", (char *)"copy", (char *)"Copy the selected text."},
 
     {P, (char *)"shift-escape", (char *)"stop", (char *)"Leave passthrough mode."},
 
@@ -98,6 +102,7 @@ typedef struct {
   int mode;
   char *keys;
   int saved;
+  char *owner;
 } spider_unbound_t;
 
 static spider_bind_t *g_custom = NULL;
@@ -201,6 +206,7 @@ void spider_bind_modes_reset_custom(void) {
       g_free(g_custom[i].keys);
       g_free(g_custom[i].command);
       g_free(g_custom[i].help);
+      g_free(g_custom[i].owner);
       memmove(&g_custom[i], &g_custom[i + 1],
               sizeof(g_custom[0]) * (size_t)(g_custom_count - i - 1));
       g_custom_count--;
@@ -229,12 +235,14 @@ static void remove_custom(int i) {
   g_free(g_custom[i].keys);
   g_free(g_custom[i].command);
   g_free(g_custom[i].help);
+  g_free(g_custom[i].owner);
   memmove(&g_custom[i], &g_custom[i + 1], sizeof(g_custom[0]) * (size_t)(g_custom_count - i - 1));
   g_custom_count--;
 }
 
 static void remove_unbound(int i) {
   g_free(g_unbound[i].keys);
+  g_free(g_unbound[i].owner);
   memmove(&g_unbound[i], &g_unbound[i + 1],
           sizeof(g_unbound[0]) * (size_t)(g_unbound_count - i - 1));
   g_unbound_count--;
@@ -333,7 +341,7 @@ static void drop_unbound(int mode, const char *keys, int saved) {
 }
 
 static int bind_layer(int mode, const char *keys, const char *command, const char *help,
-                      int saved) {
+                      int saved, const char *owner) {
   if (!keys || !keys[0] || !command) {
     return 1;
   }
@@ -346,8 +354,10 @@ static int bind_layer(int mode, const char *keys, const char *command, const cha
         same_keys(g_custom[i].keys, keys)) {
       g_free(g_custom[i].command);
       g_free(g_custom[i].help);
+      g_free(g_custom[i].owner);
       g_custom[i].command = g_strdup(command);
       g_custom[i].help = g_strdup(help ? help : "");
+      g_custom[i].owner = g_strdup(owner);
       return 1;
     }
   }
@@ -357,11 +367,12 @@ static int bind_layer(int mode, const char *keys, const char *command, const cha
   g_custom[g_custom_count].command = g_strdup(command);
   g_custom[g_custom_count].help = g_strdup(help ? help : "");
   g_custom[g_custom_count].saved = saved;
+  g_custom[g_custom_count].owner = g_strdup(owner);
   g_custom_count++;
   return 1;
 }
 
-static int unbind_layer(int mode, const char *keys, int saved) {
+static int unbind_layer(int mode, const char *keys, int saved, const char *owner) {
   if (!keys || !keys[0]) {
     return 1;
   }
@@ -381,33 +392,59 @@ static int unbind_layer(int mode, const char *keys, int saved) {
   g_unbound[g_unbound_count].mode = mode;
   g_unbound[g_unbound_count].keys = g_strdup(keys);
   g_unbound[g_unbound_count].saved = saved;
+  g_unbound[g_unbound_count].owner = g_strdup(owner);
   g_unbound_count++;
   return 1;
 }
 
+int spider_bind_set_owned(const char *mode_name, const char *keys, const char *command,
+                          const char *help, const char *owner) {
+  int mode = spider_bind_mode_from_name(mode_name);
+  return mode < 0 ? 0 : bind_layer(mode, keys, command, help, 0, owner);
+}
+
 int spider_bind_set_mode(const char *mode_name, const char *keys, const char *command,
                          const char *help) {
-  int mode = spider_bind_mode_from_name(mode_name);
-  return mode < 0 ? 0 : bind_layer(mode, keys, command, help, 0);
+  return spider_bind_set_owned(mode_name, keys, command, help, NULL);
 }
 
 int spider_bind_set_saved(const char *mode_name, const char *keys, const char *command) {
   int mode = spider_bind_mode_from_name(mode_name);
-  return mode < 0 ? 0 : bind_layer(mode, keys, command, NULL, 1);
+  return mode < 0 ? 0 : bind_layer(mode, keys, command, NULL, 1, NULL);
 }
 
 void spider_bind_set(const char *keys, const char *command) {
   spider_bind_set_mode(NULL, keys, command, NULL);
 }
 
-int spider_unbind_mode(const char *mode_name, const char *keys) {
+int spider_unbind_owned(const char *mode_name, const char *keys, const char *owner) {
   int mode = spider_bind_mode_from_name(mode_name);
-  return mode < 0 ? 0 : unbind_layer(mode, keys, 0);
+  return mode < 0 ? 0 : unbind_layer(mode, keys, 0, owner);
+}
+
+int spider_unbind_mode(const char *mode_name, const char *keys) {
+  return spider_unbind_owned(mode_name, keys, NULL);
 }
 
 int spider_unbind_saved(const char *mode_name, const char *keys) {
   int mode = spider_bind_mode_from_name(mode_name);
-  return mode < 0 ? 0 : unbind_layer(mode, keys, 1);
+  return mode < 0 ? 0 : unbind_layer(mode, keys, 1, NULL);
+}
+
+void spider_bind_drop_owner(const char *owner) {
+  if (!owner) {
+    return;
+  }
+  for (int i = g_custom_count - 1; i >= 0; i--) {
+    if (!g_custom[i].saved && spider_same_owner(g_custom[i].owner, owner)) {
+      remove_custom(i);
+    }
+  }
+  for (int i = g_unbound_count - 1; i >= 0; i--) {
+    if (!g_unbound[i].saved && spider_same_owner(g_unbound[i].owner, owner)) {
+      remove_unbound(i);
+    }
+  }
 }
 
 void spider_unbind(const char *keys) {
@@ -492,9 +529,9 @@ int spider_bind_config_line(int unbind, const char *rest, spider_layer_t layer, 
   }
   int saved = layer == SPIDER_LAYER_SAVED;
   if (unbind) {
-    unbind_layer(bind_mode, keys, saved);
+    unbind_layer(bind_mode, keys, saved, NULL);
   } else {
-    bind_layer(bind_mode, keys, command, NULL, saved);
+    bind_layer(bind_mode, keys, command, NULL, saved, NULL);
   }
   g_free(buf);
   return 1;

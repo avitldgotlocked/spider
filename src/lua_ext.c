@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <gio/gio.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include "lua_internal.h"
 
@@ -13,21 +17,34 @@
 typedef struct {
   int ref;
   int generation;
+  int epoch;
+  char *owner;
 } pending_fn_t;
 
 static pending_fn_t *pending_new(lua_State *s, int idx) {
   pending_fn_t *p = g_new0(pending_fn_t, 1);
   p->ref = spider_lua_ref_fn(s, idx);
   p->generation = spider_lua_generation();
+  p->owner = g_strdup(spider_lua_owner(s));
+  p->epoch = spider_lua_owner_epoch(p->owner);
   return p;
 }
 
+static int pending_live(const pending_fn_t *p) {
+  return p && L && p->generation == spider_lua_generation() &&
+         p->epoch == spider_lua_owner_epoch(p->owner);
+}
+
 static int pending_push(pending_fn_t *p) {
-  if (!L || p->generation != spider_lua_generation()) {
+  if (!pending_live(p)) {
     return 0;
   }
   lua_rawgeti(L, LUA_REGISTRYINDEX, p->ref);
   return 1;
+}
+
+static int pending_owned(const pending_fn_t *p, const char *owner) {
+  return p && spider_same_owner(p->owner, owner);
 }
 
 static void pending_free(pending_fn_t *p) {
@@ -37,6 +54,7 @@ static void pending_free(pending_fn_t *p) {
   if (L && p->generation == spider_lua_generation()) {
     spider_lua_unref(p->ref);
   }
+  g_free(p->owner);
   g_free(p);
 }
 
@@ -396,6 +414,7 @@ static int l_setting(lua_State *s) {
   if (!ok) {
     return luaL_error(s, "%s", spider_settings_error());
   }
+  spider_plugins_track(spider_lua_owner(s), SPIDER_OWNED_SETTING, name, 0);
   return 0;
 }
 
@@ -632,11 +651,96 @@ void spider_lua_complete(const char *command, const char *text, spider_match_add
   lua_settop(L, top);
 }
 
+#ifdef _WIN32
+static NOTIFYICONDATAW g_tray;
+static int g_tray_added = 0;
+static guint g_tray_timeout = 0;
+
+static void tray_remove(void) {
+  if (g_tray_timeout) {
+    g_source_remove(g_tray_timeout);
+    g_tray_timeout = 0;
+  }
+  if (g_tray_added) {
+    Shell_NotifyIconW(NIM_DELETE, &g_tray);
+    if (g_tray.hIcon) {
+      DestroyIcon(g_tray.hIcon);
+    }
+    memset(&g_tray, 0, sizeof(g_tray));
+    g_tray_added = 0;
+  }
+}
+
+static gboolean tray_expired(gpointer data) {
+  (void)data;
+  g_tray_timeout = 0;
+  tray_remove();
+  return G_SOURCE_REMOVE;
+}
+
+static void copy_wide(wchar_t *dest, size_t cap, const char *text) {
+  wchar_t *wide = (wchar_t *)g_utf8_to_utf16(text ? text : "", -1, NULL, NULL, NULL);
+  dest[0] = 0;
+  if (wide) {
+    wcsncpy(dest, wide, cap - 1);
+    dest[cap - 1] = 0;
+  }
+  g_free(wide);
+}
+
+static int windows_notify(const char *title, const char *body) {
+  HWND window = (HWND)spider_ui_native_window();
+  if (!window) {
+    return 0;
+  }
+  if (!g_tray_added) {
+    memset(&g_tray, 0, sizeof(g_tray));
+    g_tray.cbSize = sizeof(g_tray);
+    g_tray.hWnd = window;
+    g_tray.uID = 1;
+    g_tray.uFlags = NIF_ICON | NIF_TIP;
+    char exe_dir[4096];
+    spider_exe_dir(exe_dir, sizeof(exe_dir));
+    char *icon = g_build_filename(exe_dir, "spider.ico", NULL);
+    wchar_t *wide_icon = (wchar_t *)g_utf8_to_utf16(icon, -1, NULL, NULL, NULL);
+    g_tray.hIcon = wide_icon ? (HICON)LoadImageW(NULL, wide_icon, IMAGE_ICON, 0, 0,
+                                                  LR_LOADFROMFILE | LR_DEFAULTSIZE)
+                             : NULL;
+    if (!g_tray.hIcon) {
+      g_tray.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    }
+    g_free(wide_icon);
+    g_free(icon);
+    copy_wide(g_tray.szTip, G_N_ELEMENTS(g_tray.szTip), "spider");
+    if (!Shell_NotifyIconW(NIM_ADD, &g_tray)) {
+      return 0;
+    }
+    g_tray_added = 1;
+  }
+  g_tray.uFlags = NIF_INFO;
+  g_tray.dwInfoFlags = NIIF_INFO;
+  copy_wide(g_tray.szInfoTitle, G_N_ELEMENTS(g_tray.szInfoTitle), title);
+  copy_wide(g_tray.szInfo, G_N_ELEMENTS(g_tray.szInfo), body && body[0] ? body : " ");
+  int ok = Shell_NotifyIconW(NIM_MODIFY, &g_tray) != 0;
+  if (g_tray_timeout) {
+    g_source_remove(g_tray_timeout);
+  }
+  g_tray_timeout = g_timeout_add_seconds(20, tray_expired, NULL);
+  return ok;
+}
+#endif
+
 static GDBusConnection *g_bus = NULL;
 
 static int l_notify(lua_State *s) {
   const char *title = luaL_checkstring(s, 1);
   const char *body = luaL_optstring(s, 2, "");
+#ifdef _WIN32
+  if (!windows_notify(title, body)) {
+    spider_ui_flash(title);
+  }
+  return 0;
+#endif
   if (!g_bus) {
     g_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
   }
@@ -664,7 +768,7 @@ static char *plugin_data_dir(const char *name) {
 }
 
 static const char *default_plugin_name(lua_State *s, int idx) {
-  const char *name = luaL_optstring(s, idx, spider_lua_current_plugin());
+  const char *name = luaL_optstring(s, idx, spider_lua_owner(s));
   if (!name || !name[0]) {
     name = "init";
   }
@@ -760,149 +864,6 @@ static int l_storage_save(lua_State *s) {
   (void)s;
   spider_lua_storage_save_all();
   return 0;
-}
-
-typedef struct {
-  char *name;
-  char *path;
-  char *status;
-} plugin_t;
-
-static GPtrArray *g_plugins = NULL;
-
-static void plugin_free(gpointer data) {
-  plugin_t *p = data;
-  g_free(p->name);
-  g_free(p->path);
-  g_free(p->status);
-  g_free(p);
-}
-
-static int is_disabled(const char *name) {
-  const char *list = spider_setting_get("plugins.disabled", NULL);
-  if (!list || !list[0]) {
-    return 0;
-  }
-  char **parts = g_strsplit_set(list, ", ", -1);
-  int hit = 0;
-  for (int i = 0; parts[i]; i++) {
-    if (strcmp(parts[i], name) == 0) {
-      hit = 1;
-    }
-  }
-  g_strfreev(parts);
-  return hit;
-}
-
-static void add_package_dir(const char *dir) {
-  lua_getglobal(L, "package");
-  lua_getfield(L, -1, "path");
-  char *path = g_strdup_printf("%s/?.lua;%s/?/init.lua;%s", dir, dir, lua_tostring(L, -1));
-  lua_pop(L, 1);
-  lua_pushstring(L, path);
-  lua_setfield(L, -2, "path");
-  lua_pop(L, 1);
-  g_free(path);
-}
-
-static void set_plugin_table(const char *name, const char *dir) {
-  lua_getglobal(L, "spider");
-  if (name) {
-    lua_createtable(L, 0, 2);
-    lua_pushstring(L, name);
-    lua_setfield(L, -2, "name");
-    lua_pushstring(L, dir);
-    lua_setfield(L, -2, "dir");
-  } else {
-    lua_pushnil(L);
-  }
-  lua_setfield(L, -2, "plugin");
-  lua_pop(L, 1);
-}
-
-static void load_plugin(const char *name, const char *file, const char *dir) {
-  plugin_t *p = g_new0(plugin_t, 1);
-  p->name = g_strdup(name);
-  p->path = g_strdup(file);
-  g_ptr_array_add(g_plugins, p);
-  if (is_disabled(name)) {
-    p->status = g_strdup("disabled");
-    return;
-  }
-  spider_lua_set_current_plugin(name);
-  set_plugin_table(name, dir);
-  if (luaL_loadfile(L, file) != LUA_OK) {
-    const char *err = lua_tostring(L, -1);
-    p->status = g_strdup_printf("error: %s", err ? err : "load failed");
-    spider_message(SPIDER_MSG_ERROR, "lua [%s] load: %s", name, err ? err : "failed");
-    lua_pop(L, 1);
-  } else if (spider_lua_pcall(0, 0, "load")) {
-    p->status = g_strdup("loaded");
-  } else {
-    const char *last = spider_messages_last();
-    const char *nl = last ? strchr(last, '\n') : NULL;
-    p->status = g_strdup_printf("error: %.*s", nl ? (int)(nl - last) : 200, last ? last : "");
-  }
-  set_plugin_table(NULL, NULL);
-  spider_lua_set_current_plugin(NULL);
-}
-
-void spider_lua_load_plugins(void) {
-  if (!L) {
-    return;
-  }
-  if (g_plugins) {
-    g_ptr_array_free(g_plugins, TRUE);
-  }
-  g_plugins = g_ptr_array_new_with_free_func(plugin_free);
-  char *root = g_build_filename(g_get_user_config_dir(), "spider", "plugins", NULL);
-  GDir *dir = g_dir_open(root, 0, NULL);
-  if (!dir) {
-    g_free(root);
-    return;
-  }
-  GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
-  const char *entry;
-  while ((entry = g_dir_read_name(dir)) != NULL) {
-    if (entry[0] != '.') {
-      g_ptr_array_add(names, g_strdup(entry));
-    }
-  }
-  g_dir_close(dir);
-  g_ptr_array_sort(names, spider_compare_strv);
-  for (guint i = 0; i < names->len; i++) {
-    const char *entry_name = g_ptr_array_index(names, i);
-    char *full = g_build_filename(root, entry_name, NULL);
-    if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-      char *init = g_build_filename(full, "init.lua", NULL);
-      if (g_file_test(init, G_FILE_TEST_IS_REGULAR)) {
-        add_package_dir(full);
-        load_plugin(entry_name, init, full);
-      }
-      g_free(init);
-    } else if (g_str_has_suffix(entry_name, ".lua")) {
-      char *name = g_strndup(entry_name, strlen(entry_name) - 4);
-      load_plugin(name, full, root);
-      g_free(name);
-    }
-    g_free(full);
-  }
-  g_ptr_array_free(names, TRUE);
-  g_free(root);
-}
-
-char *spider_lua_plugins_text(void) {
-  GString *out = g_string_new("");
-  if (!g_plugins || g_plugins->len == 0) {
-    char *root = g_build_filename(g_get_user_config_dir(), "spider", "plugins", NULL);
-    g_string_append_printf(out, "no plugins in %s\n", root);
-    g_free(root);
-  }
-  for (guint i = 0; g_plugins && i < g_plugins->len; i++) {
-    plugin_t *p = g_ptr_array_index(g_plugins, i);
-    g_string_append_printf(out, "%-20s %s\n    %s\n", p->name, p->status, p->path);
-  }
-  return g_string_free(out, FALSE);
 }
 
 static int l_prompt_set(lua_State *s) {
@@ -1089,6 +1050,7 @@ static struct {
   int lines_ref;
   GPtrArray *lines;
   int selected;
+  char *owner;
 } g_panel;
 
 static int g_panel_serial = 0;
@@ -1145,6 +1107,7 @@ static void panel_free_state(void) {
   if (g_panel.lines) {
     g_ptr_array_free(g_panel.lines, TRUE);
   }
+  g_free(g_panel.owner);
   int id = g_panel.id;
   memset(&g_panel, 0, sizeof(g_panel));
   g_panel.id = id;
@@ -1220,6 +1183,7 @@ static int l_panel(lua_State *s) {
   }
   panel_free_state();
   g_panel.id = ++g_panel_serial;
+  g_panel.owner = g_strdup(spider_lua_owner(s));
   g_panel.on_select = opt_fn(s, 1, "on_select");
   g_panel.on_key = opt_fn(s, 1, "on_key");
   g_panel.on_close = opt_fn(s, 1, "on_close");
@@ -1294,6 +1258,7 @@ void spider_lua_panel_key(spider_client_t *client, const char *token) {
 typedef struct {
   pending_fn_t *on_enter;
   pending_fn_t *on_leave;
+  char *owner;
 } mode_hooks_t;
 
 static GHashTable *g_mode_hooks = NULL;
@@ -1302,6 +1267,7 @@ static void mode_hooks_free(gpointer data) {
   mode_hooks_t *h = data;
   pending_free(h->on_enter);
   pending_free(h->on_leave);
+  g_free(h->owner);
   g_free(h);
 }
 
@@ -1333,6 +1299,7 @@ static int l_mode_define(lua_State *s) {
     mode_hooks_t *h = g_new0(mode_hooks_t, 1);
     h->on_enter = opt_fn(s, 2, "on_enter");
     h->on_leave = opt_fn(s, 2, "on_leave");
+    h->owner = g_strdup(spider_lua_owner(s));
     g_hash_table_replace(g_mode_hooks, g_strdup(name), h);
   }
   return 0;
@@ -1407,6 +1374,7 @@ static int l_rule(lua_State *s) {
   if (!id) {
     return luaL_error(s, "rule: %s", err);
   }
+  spider_plugins_track(spider_lua_owner(s), SPIDER_OWNED_RULE, NULL, id);
   lua_pushinteger(s, id);
   return 1;
 }
@@ -1421,6 +1389,12 @@ static int l_search_engine(lua_State *s) {
   const char *url = luaL_optstring(s, 2, NULL);
   const char *suggest = spider_lua_opt_string(s, 3, "suggest");
   spider_search_engine_set(name, url, url ? suggest : NULL, SPIDER_LAYER_SESSION);
+  if (spider_settings_page_recording()) {
+    spider_settings_page_record_engine(name, url, url ? suggest : NULL);
+  }
+  if (url) {
+    spider_plugins_track(spider_lua_owner(s), SPIDER_OWNED_ENGINE, name, 0);
+  }
   return 0;
 }
 
@@ -1726,6 +1700,9 @@ void spider_lua_ext_open(lua_State *s, int spider_table, int tab_methods) {
 }
 
 void spider_lua_ext_shutdown(void) {
+#ifdef _WIN32
+  tray_remove();
+#endif
   spider_lua_storage_save_all();
   prompt_cancel_open();
   prompt_clear();
@@ -1762,6 +1739,122 @@ void spider_lua_ext_shutdown(void) {
     g_list_free(values);
     g_hash_table_remove_all(g_evals);
   }
+}
+
+static void drop_owned_functions(const char *key, const char *field, const char *owner) {
+  int top = lua_gettop(L);
+  if (lua_getfield(L, LUA_REGISTRYINDEX, key) != LUA_TTABLE) {
+    lua_settop(L, top);
+    return;
+  }
+  int table = lua_gettop(L);
+  if (field) {
+    lua_Integer n = (lua_Integer)luaL_len(L, table);
+    lua_Integer out = 1;
+    for (lua_Integer i = 1; i <= n; i++) {
+      lua_rawgeti(L, table, i);
+      lua_getfield(L, -1, field);
+      int owned = spider_same_owner(spider_lua_fn_owner(L, -1), owner);
+      lua_pop(L, 1);
+      if (owned) {
+        lua_pop(L, 1);
+      } else {
+        lua_rawseti(L, table, out++);
+      }
+    }
+    for (lua_Integer i = out; i <= n; i++) {
+      lua_pushnil(L);
+      lua_rawseti(L, table, i);
+    }
+  } else {
+    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
+    lua_pushnil(L);
+    while (lua_next(L, table)) {
+      if (lua_type(L, -2) == LUA_TSTRING &&
+          spider_same_owner(spider_lua_fn_owner(L, -1), owner)) {
+        g_ptr_array_add(names, g_strdup(lua_tostring(L, -2)));
+      }
+      lua_pop(L, 1);
+    }
+    for (guint i = 0; i < names->len; i++) {
+      lua_pushnil(L);
+      lua_setfield(L, table, g_ptr_array_index(names, i));
+    }
+    g_ptr_array_free(names, TRUE);
+  }
+  lua_settop(L, top);
+}
+
+static void drop_owned_storage(const char *owner) {
+  int top = lua_gettop(L);
+  if (lua_getfield(L, LUA_REGISTRYINDEX, STORAGE_KEY) == LUA_TTABLE) {
+    if (lua_getfield(L, -1, owner) == LUA_TTABLE) {
+      storage_save_one(owner, -1);
+    }
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    lua_setfield(L, -2, owner);
+  }
+  lua_settop(L, top);
+}
+
+void spider_lua_ext_drop_owner(const char *owner) {
+  if (!owner || !L) {
+    return;
+  }
+  drop_owned_storage(owner);
+  if (g_prompt.kind != LP_NONE && pending_owned(g_prompt.fn, owner)) {
+    spider_ui_set_mode(SPIDER_MODE_NORMAL);
+    prompt_clear();
+  }
+  if (g_panel.open && (pending_owned(g_panel.on_select, owner) ||
+                       pending_owned(g_panel.on_key, owner) ||
+                       pending_owned(g_panel.on_close, owner) ||
+                       spider_same_owner(g_panel.owner, owner))) {
+    spider_ui_set_mode(SPIDER_MODE_NORMAL);
+  }
+  if (g_segments) {
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    g_hash_table_iter_init(&iter, g_segments);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+      if (pending_owned(((lua_segment_t *)value)->fn, owner)) {
+        g_hash_table_iter_remove(&iter);
+      }
+    }
+    schedule_refresh();
+  }
+  if (g_mode_hooks) {
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    g_hash_table_iter_init(&iter, g_mode_hooks);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+      mode_hooks_t *h = value;
+      if (pending_owned(h->on_enter, owner) || pending_owned(h->on_leave, owner) ||
+          spider_same_owner(h->owner, owner)) {
+        if (spider_ui()->mode == SPIDER_MODE_CUSTOM &&
+            strcmp(spider_bind_mode_name(spider_ui()->custom_mode), key) == 0) {
+          spider_ui_set_mode(SPIDER_MODE_NORMAL);
+        }
+        g_hash_table_iter_remove(&iter);
+      }
+    }
+  }
+  if (g_menu_items) {
+    if (spider_menu_is_open()) {
+      spider_menu_close();
+    }
+    for (guint i = g_menu_items->len; i > 0; i--) {
+      lua_menu_item_t *m = g_ptr_array_index(g_menu_items, i - 1);
+      if (pending_owned(m->fn, owner)) {
+        g_ptr_array_remove_index(g_menu_items, i - 1);
+      }
+    }
+  }
+  drop_owned_functions(COMPLETIONS_KEY, NULL, owner);
+  drop_owned_functions(URL_SOURCES_KEY, "fn", owner);
 }
 
 int spider_lua_tabs_reset_colors(int index) {

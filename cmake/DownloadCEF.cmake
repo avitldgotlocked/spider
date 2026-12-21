@@ -56,7 +56,7 @@ function(DownloadCEF version platform type download_dir strip)
   # libcef.so ships with ~1 GB of debug info that is never loaded at run time;
   # stripping it once here shrinks build/ copies and installs alike.
   set(stamp "${CEF_ROOT}/Release/.spider-stripped-v2")
-  if(strip AND NOT EXISTS "${stamp}")
+  if(strip AND EXISTS "${CEF_ROOT}/Release/libcef.so" AND NOT EXISTS "${stamp}")
     find_program(SPIDER_STRIP_TOOL NAMES strip)
     if(SPIDER_STRIP_TOOL)
       message(STATUS "Stripping debug symbols from libcef.so")

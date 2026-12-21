@@ -765,6 +765,31 @@ static void cmd_mark(spider_client_t *c, const char *arg, int count, void *data)
   spider_marks_begin(jump);
 }
 
+enum { EDIT_COPY, EDIT_PASTE };
+
+static void cmd_edit_action(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)arg, (void)count;
+  if (!c || !c->browser) {
+    return;
+  }
+  cef_frame_t *frame = c->browser->get_focused_frame(c->browser);
+  if (!frame) {
+    frame = c->browser->get_main_frame(c->browser);
+  }
+  if (!frame) {
+    return;
+  }
+  switch (GPOINTER_TO_INT(data)) {
+  case EDIT_COPY:
+    frame->copy(frame);
+    break;
+  case EDIT_PASTE:
+    frame->paste(frame);
+    break;
+  }
+  frame->base.release(&frame->base);
+}
+
 static void cmd_view_source(spider_client_t *c, const char *arg, int count, void *data) {
   (void)arg, (void)count, (void)data;
   if (!c || !c->url || !c->url[0]) {
@@ -937,12 +962,50 @@ static void cmd_debug_click(spider_client_t *c, const char *arg, int count, void
   spider_ui_debug_click(x, y, strcmp(which, "right") == 0);
 }
 
+static void cmd_debug_perf(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)arg, (void)count, (void)data;
+  spider_perf_toggle();
+}
+
+static void cmd_settings_page(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)count, (void)data;
+  char *section = g_strstrip(g_strdup(arg ? arg : ""));
+  spider_settings_page_open(c, section);
+  g_free(section);
+}
+
 static void cmd_plugins(spider_client_t *c, const char *arg, int count, void *data) {
   (void)c, (void)arg, (void)count, (void)data;
-  char *text = spider_lua_plugins_text();
+  char *text = spider_plugins_text();
   spider_ui_set_mode(SPIDER_MODE_HELP);
   spider_ui_set_panel(text);
   g_free(text);
+}
+
+static void cmd_plugin_action(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)count;
+  char *id = g_strstrip(g_strdup(arg ? arg : ""));
+  spider_plugin_request(data, id);
+  g_free(id);
+}
+
+static void cmd_theme(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)count, (void)data;
+  char *name = g_strstrip(g_strdup(arg ? arg : ""));
+  if (!name[0]) {
+    char *text = spider_themes_text();
+    spider_ui_set_mode(SPIDER_MODE_HELP);
+    spider_ui_set_panel(text);
+    g_free(text);
+  } else if (strcmp(name, "none") != 0 && !spider_theme_exists(name)) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), "no theme %s", name);
+    spider_ui_flash(msg);
+  } else {
+    spider_setting_set("theme", NULL, strcmp(name, "none") == 0 ? NULL : name, SPIDER_LAYER_SAVED);
+    spider_config_save();
+  }
+  g_free(name);
 }
 
 static void config_edit_done(GPid pid, gint status, gpointer data) {
@@ -984,6 +1047,8 @@ static void register_builtins(void) {
   add("back", cmd_back, "Go back [count] pages.", R, NULL);
   add("forward", cmd_forward, "Go forward [count] pages.", R, NULL);
   add("history", cmd_history, "Show history.", 0, NULL);
+  add("copy", cmd_edit_action, "Copy the selected text.", 0, GINT_TO_POINTER(EDIT_COPY));
+  add("paste", cmd_edit_action, "Paste into the focused field.", 0, GINT_TO_POINTER(EDIT_PASTE));
   add("session-save", cmd_session_save, "Save the session.", 0, NULL);
   add("session-load", cmd_session_load, "Restore the saved session.", 0, NULL);
   add("session-restore", cmd_session_load, "Restore the saved session.", 0, NULL);
@@ -1097,6 +1162,17 @@ static void register_builtins(void) {
   add("config-source", cmd_config_source, "Reload config and init.lua.", 0, NULL);
   add("messages", cmd_messages, "Show the message log.", 0, NULL);
   add("plugins", cmd_plugins, "List plugins and their status.", 0, NULL);
+  add("settings", cmd_settings_page,
+      "settings [settings|engines|plugins|themes]: open the settings page.", 0, NULL);
+  add("plugin-load", cmd_plugin_action, "plugin-load ID: load (or retry) a plugin.", 0,
+      (void *)"load");
+  add("plugin-unload", cmd_plugin_action, "plugin-unload ID: unload a plugin and remove "
+      "everything it added.", 0, (void *)"unload");
+  add("plugin-reload", cmd_plugin_action, "plugin-reload ID: unload, re-read and load a plugin.",
+      0, (void *)"reload");
+  add("theme", cmd_theme, "theme [NAME|none]: list themes or switch theme (saved).", 0, NULL);
+  add("debug-perf", cmd_debug_perf,
+      "Log drawing, page frame and input timings to :messages every 2 s (toggle).", 0, NULL);
   spider_command_register("debug-click", cmd_debug_click, "debug-click X Y [left|right]",
                           SPIDER_CMD_HIDDEN, NULL, NULL);
   add("screenshot", cmd_screenshot, "screenshot [PATH]: save the window as PNG.", 0, NULL);
@@ -1155,6 +1231,17 @@ void spider_command_unregister_flagged(int flags) {
   for (guint i = g_commands->len; i > 0; i--) {
     const spider_cmd_t *cmd = g_ptr_array_index(g_commands, i - 1);
     if (cmd->flags & flags) {
+      g_ptr_array_remove_index(g_commands, i - 1);
+    }
+  }
+}
+
+void spider_command_unregister_matching(int (*match)(const spider_cmd_t *cmd, void *ctx),
+                                        void *ctx) {
+  ensure();
+  for (guint i = g_commands->len; i > 0; i--) {
+    const spider_cmd_t *cmd = g_ptr_array_index(g_commands, i - 1);
+    if (match(cmd, ctx)) {
       g_ptr_array_remove_index(g_commands, i - 1);
     }
   }

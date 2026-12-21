@@ -10,6 +10,7 @@ typedef enum { ST_BOOL, ST_INT, ST_DOUBLE, ST_STRING, ST_ENUM, ST_COLOR } st_typ
 typedef struct {
   char *saved;
   char *session;
+  char *theme;
 } layered_t;
 
 typedef struct {
@@ -33,6 +34,7 @@ static void changed_restart(const char *name, const char *host);
 static void changed_adblock_allow(const char *name, const char *host);
 static void changed_adblock_lists(const char *name, const char *host);
 static void changed_spellcheck(const char *name, const char *host);
+static void changed_theme(const char *name, const char *host);
 
 #define PH SPIDER_SETTING_PER_HOST
 #define RS SPIDER_SETTING_RESTART
@@ -45,7 +47,8 @@ static setting_t k_table[] = {
      "Cookie policy."},
     {"downloads.dir", ST_STRING, "", NULL, 0, NULL, "Download directory (default XDG)."},
     {"downloads.prompt", ST_BOOL, "false", NULL, 0, NULL, "Ask where to save downloads."},
-    {"editor", ST_STRING, "", NULL, 0, NULL, "External editor (default $EDITOR)."},
+    {"editor", ST_STRING, "", NULL, 0, NULL,
+     "External editor (default $EDITOR, else vi; Notepad on Windows)."},
     {"fonts.path", ST_STRING, "", NULL, 0, changed_ui, "TTF font file for the chrome."},
     {"fonts.size", ST_INT, "13", "6|72", 0, changed_ui, "Chrome font size."},
     {"gpu", ST_BOOL, "false", NULL, RS, changed_restart, "GPU (shared texture) painting."},
@@ -68,7 +71,11 @@ static setting_t k_table[] = {
     {"tabs.height", ST_INT, "23", "0|100", 0, changed_ui, "Tab bar height (0 hides it)."},
     {"tabs.open-next", ST_BOOL, "false", NULL, 0, NULL,
      "Open new tabs next to the current one instead of at the end."},
+    {"theme", ST_STRING, "", NULL, 0, changed_theme,
+     "Theme file: NAME (themes/NAME.lua in the config directory) or a path; empty: none."},
     {"ui.scale", ST_DOUBLE, "0", "0|4", 0, changed_ui, "UI and page scale (0 = auto)."},
+    {"ui.renderer", ST_ENUM, "auto", "auto|direct3d11|direct3d12|direct3d|opengl|opengles2|software",
+     RS, changed_restart, "How SDL draws the window (restart to apply; auto picks the best)."},
     {"user-agent", ST_STRING, "", NULL, PH, changed_site, "User-Agent override."},
     {"zoom", ST_DOUBLE, "1", "0.25|5", PH, changed_site, "Page zoom factor."},
     {"adblock.allow", ST_BOOL, "false", NULL, PH, changed_adblock_allow,
@@ -175,6 +182,7 @@ static void layered_free(gpointer data) {
   }
   g_free(l->saved);
   g_free(l->session);
+  g_free(l->theme);
   g_free(l);
 }
 
@@ -182,13 +190,23 @@ static const char *layered_value(const layered_t *l) {
   if (!l) {
     return NULL;
   }
-  return l->session ? l->session : l->saved;
+  return l->session ? l->session : l->saved ? l->saved : l->theme;
+}
+
+static char **layered_slot(layered_t *l, spider_layer_t layer) {
+  return layer == SPIDER_LAYER_SESSION ? &l->session
+         : layer == SPIDER_LAYER_THEME ? &l->theme
+                                       : &l->saved;
 }
 
 static void layered_set(layered_t *l, spider_layer_t layer, const char *value) {
-  char **slot = layer == SPIDER_LAYER_SESSION ? &l->session : &l->saved;
+  char **slot = layered_slot(l, layer);
   g_free(*slot);
   *slot = value ? g_strdup(value) : NULL;
+}
+
+static int layered_empty(const layered_t *l) {
+  return !l->saved && !l->session && !l->theme;
 }
 
 static int builtin_count(void) {
@@ -528,7 +546,7 @@ int spider_setting_set(const char *name, const char *host, const char *value,
       g_hash_table_insert(s->hosts, g_strdup(host), l);
     }
     layered_set(l, layer, canon);
-    if (!l->saved && !l->session) {
+    if (layered_empty(l)) {
       g_hash_table_remove(s->hosts, host);
     }
   } else {
@@ -594,6 +612,21 @@ uint32_t spider_setting_color_or(const char *name, const char *fallback) {
   return spider_setting_color(fallback);
 }
 
+int spider_setting_info(const char *name, spider_setting_info_t *out) {
+  setting_t *s = find(name);
+  if (!s || !out) {
+    return 0;
+  }
+  static const char *types[] = {"bool", "int", "number", "string", "enum", "color"};
+  out->name = s->name;
+  out->type = types[s->type];
+  out->def = s->def ? s->def : "";
+  out->choices = s->choices ? s->choices : "";
+  out->help = s->help ? s->help : "";
+  out->flags = s->flags;
+  return 1;
+}
+
 const char *spider_setting_help(const char *name) {
   setting_t *s = find(name);
   return s && s->help ? s->help : "";
@@ -632,7 +665,7 @@ void spider_keyword_set(const char *word, const char *url, spider_layer_t layer)
     g_hash_table_insert(g_keywords, g_strdup(word), l);
   }
   layered_set(l, layer, url);
-  if (!l->saved && !l->session) {
+  if (layered_empty(l)) {
     g_hash_table_remove(g_keywords, word);
   }
 }
@@ -650,7 +683,7 @@ void spider_settings_clear_layer(spider_layer_t layer) {
   ensure_index();
   for (int i = 0; i < setting_count(); i++) {
     setting_t *s = setting_at(i);
-    int had = (layer == SPIDER_LAYER_SESSION ? s->base.session : s->base.saved) != NULL;
+    int had = *layered_slot(&s->base, layer) != NULL;
     layered_set(&s->base, layer, NULL);
     if (s->hosts) {
       GHashTableIter iter;
@@ -659,11 +692,11 @@ void spider_settings_clear_layer(spider_layer_t layer) {
       g_hash_table_iter_init(&iter, s->hosts);
       while (g_hash_table_iter_next(&iter, &key, &value)) {
         layered_t *l = value;
-        if ((layer == SPIDER_LAYER_SESSION ? l->session : l->saved) != NULL) {
+        if (*layered_slot(l, layer) != NULL) {
           had = 1;
         }
         layered_set(l, layer, NULL);
-        if (!l->saved && !l->session) {
+        if (layered_empty(l)) {
           g_hash_table_iter_remove(&iter);
         }
       }
@@ -679,7 +712,7 @@ void spider_settings_clear_layer(spider_layer_t layer) {
   while (g_hash_table_iter_next(&iter, &key, &value)) {
     layered_t *l = value;
     layered_set(l, layer, NULL);
-    if (!l->saved && !l->session) {
+    if (layered_empty(l)) {
       g_hash_table_iter_remove(&iter);
     }
   }
@@ -851,7 +884,7 @@ static void layered_table_set(GHashTable *table, const char *key, const char *va
     g_hash_table_insert(table, g_strdup(key), l);
   }
   layered_set(l, layer, value);
-  if (!l->saved && !l->session) {
+  if (layered_empty(l)) {
     g_hash_table_remove(table, key);
   }
 }
@@ -904,7 +937,7 @@ void spider_search_engines_clear_layer(spider_layer_t layer) {
   while (g_hash_table_iter_next(&iter, &key, &value)) {
     layered_t *l = value;
     layered_set(l, layer, NULL);
-    if (!l->saved && !l->session) {
+    if (layered_empty(l)) {
       g_hash_table_iter_remove(&iter);
     }
   }
@@ -1108,7 +1141,11 @@ const char *spider_config_editor(void) {
     return editor;
   }
   const char *env = getenv("EDITOR");
+#ifdef _WIN32
+  return env && env[0] ? env : "notepad.exe";
+#else
   return env && env[0] ? env : "vi";
+#endif
 }
 
 const char *spider_config_cookies(void) {
@@ -1171,6 +1208,7 @@ static void free_extra(setting_t *s) {
   g_free((char *)s->help);
   layered_set(&s->base, SPIDER_LAYER_SAVED, NULL);
   layered_set(&s->base, SPIDER_LAYER_SESSION, NULL);
+  layered_set(&s->base, SPIDER_LAYER_THEME, NULL);
   if (s->hosts) {
     g_hash_table_destroy(s->hosts);
   }
@@ -1263,6 +1301,17 @@ void spider_settings_undefine_user(void) {
   g_ptr_array_set_size(g_extra, 0);
 }
 
+void spider_setting_undefine(const char *name) {
+  ensure_index();
+  setting_t *s = name ? g_hash_table_lookup(g_index, name) : NULL;
+  if (!s || !(s->flags & SPIDER_SETTING_USER)) {
+    return;
+  }
+  g_hash_table_remove(g_index, s->name);
+  g_ptr_array_remove(g_extra, s);
+  free_extra(s);
+}
+
 int spider_setting_is_user(const char *name) {
   setting_t *s = find(name);
   return s && (s->flags & SPIDER_SETTING_USER);
@@ -1310,4 +1359,9 @@ static void changed_adblock_lists(const char *name, const char *host) {
 static void changed_spellcheck(const char *name, const char *host) {
   (void)name, (void)host;
   spider_apply_spellcheck();
+}
+
+static void changed_theme(const char *name, const char *host) {
+  (void)name, (void)host;
+  spider_themes_apply();
 }

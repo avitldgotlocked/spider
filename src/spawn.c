@@ -7,8 +7,11 @@
 #include <string.h>
 #include <signal.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#include <gio/gio.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #include "include/capi/cef_frame_capi.h"
 #include "include/capi/cef_string_visitor_capi.h"
@@ -55,6 +58,9 @@ struct spawn_job {
   guint stdin_watch;
   spider_spawn_done_fn done;
   void *done_data;
+#ifdef _WIN32
+  GSubprocess *proc;
+#endif
 };
 
 static GHashTable *g_jobs = NULL;
@@ -114,6 +120,11 @@ static void job_free(spawn_job_t *job) {
   if (job->err) {
     g_string_free(job->err, TRUE);
   }
+#ifdef _WIN32
+  if (job->proc) {
+    g_object_unref(job->proc);
+  }
+#endif
   g_free(job);
 }
 
@@ -141,12 +152,14 @@ static void drain_fifo(spawn_job_t *job) {
   run_fifo_lines(job);
 }
 
+#ifndef _WIN32
 static gboolean fifo_ready(GIOChannel *source, GIOCondition cond, gpointer data) {
   (void)source;
   (void)cond;
   drain_fifo(data);
   return G_SOURCE_CONTINUE;
 }
+#endif
 
 static void maybe_finish(spawn_job_t *job) {
   if (!job->exited || job->open_streams > 0) {
@@ -159,10 +172,31 @@ static void maybe_finish(spawn_job_t *job) {
       run_fifo_lines(job);
     }
   }
+#ifdef _WIN32
+  if (job->fifo_path && job->fifo_buf) {
+    char *commands = NULL;
+    gsize len = 0;
+    if (g_file_get_contents(job->fifo_path, &commands, &len, NULL) && len) {
+      for (gsize i = 0; i < len; i++) {
+        if (commands[i] == '\r') {
+          commands[i] = '\n';
+        }
+      }
+      g_string_append_len(job->fifo_buf, commands, (gssize)len);
+      g_string_append_c(job->fifo_buf, '\n');
+      run_fifo_lines(job);
+    }
+    g_free(commands);
+  }
+#endif
   if (job->done) {
+#ifdef _WIN32
+    int code = job->status;
+#else
     int code = WIFEXITED(job->status)     ? WEXITSTATUS(job->status)
                : WIFSIGNALED(job->status) ? 128 + WTERMSIG(job->status)
                                           : -1;
+#endif
     job->done(code, job->out ? job->out->str : "", job->err ? job->err->str : "",
               job->done_data);
     job_free(job);
@@ -183,6 +217,7 @@ static void maybe_finish(spawn_job_t *job) {
   job_free(job);
 }
 
+#ifndef _WIN32
 static void child_exited(GPid pid, gint status, gpointer data) {
   spawn_job_t *job = data;
   g_spawn_close_pid(pid);
@@ -250,6 +285,7 @@ static gboolean stdin_ready(GIOChannel *source, GIOCondition cond, gpointer data
   job->stdin_watch = 0;
   return G_SOURCE_REMOVE;
 }
+#endif
 
 static char *write_temp(const char *dir, const char *name, const char *contents) {
   char *path = g_strdup_printf("%s/%s-XXXXXX", dir, name);
@@ -265,7 +301,69 @@ static char *write_temp(const char *dir, const char *name, const char *contents)
   return path;
 }
 
+#ifdef _WIN32
+static char *find_script_file(const char *dir_base, const char *dir, const char *name) {
+  static const char *exts[] = {"", ".bat", ".cmd", ".ps1", ".py", ".exe", NULL};
+  for (int i = 0; exts[i]; i++) {
+    char *file = g_strconcat(name, exts[i], NULL);
+    char *path = g_build_filename(dir_base, dir, file, NULL);
+    g_free(file);
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+      return path;
+    }
+    g_free(path);
+  }
+  return NULL;
+}
+
+static void wrap_windows_script(spawn_job_t *job) {
+  const char *script = job->argv[0];
+  const char *dot = strrchr(script, '.');
+  const char *prefix[6] = {NULL};
+  if (dot && (g_ascii_strcasecmp(dot, ".bat") == 0 || g_ascii_strcasecmp(dot, ".cmd") == 0)) {
+    prefix[0] = "cmd.exe";
+    prefix[1] = "/c";
+  } else if (dot && g_ascii_strcasecmp(dot, ".ps1") == 0) {
+    prefix[0] = "powershell.exe";
+    prefix[1] = "-NoProfile";
+    prefix[2] = "-ExecutionPolicy";
+    prefix[3] = "Bypass";
+    prefix[4] = "-File";
+  } else if (dot && g_ascii_strcasecmp(dot, ".py") == 0) {
+    prefix[0] = "py.exe";
+  } else {
+    return;
+  }
+  GPtrArray *argv = g_ptr_array_new();
+  for (int i = 0; prefix[i]; i++) {
+    g_ptr_array_add(argv, g_strdup(prefix[i]));
+  }
+  for (int i = 0; job->argv[i]; i++) {
+    g_ptr_array_add(argv, g_strdup(job->argv[i]));
+  }
+  g_ptr_array_add(argv, NULL);
+  g_strfreev(job->argv);
+  job->argv = (char **)g_ptr_array_free(argv, FALSE);
+}
+#endif
+
 static char *resolve_userscript(const char *name) {
+#ifdef _WIN32
+  if (strchr(name, '/') || strchr(name, '\\') || strchr(name, ':')) {
+    return name[0] == '~' ? g_build_filename(g_get_home_dir(), name + 1, NULL) : g_strdup(name);
+  }
+  const char *win_dirs[] = {"spider/userscripts-bin", "qutebrowser/userscripts", NULL};
+  for (int i = 0; win_dirs[i]; i++) {
+    char *path = find_script_file(g_get_user_config_dir(), win_dirs[i], name);
+    if (!path) {
+      path = find_script_file(g_get_user_data_dir(), win_dirs[i], name);
+    }
+    if (path) {
+      return path;
+    }
+  }
+  return g_find_program_in_path(name);
+#else
   if (strchr(name, '/')) {
     return name[0] == '~' ? g_build_filename(g_get_home_dir(), name + 1, NULL) : g_strdup(name);
   }
@@ -284,7 +382,76 @@ static char *resolve_userscript(const char *name) {
   }
   char *found = g_find_program_in_path(name);
   return found;
+#endif
 }
+
+#ifdef _WIN32
+static void communicated(GObject *source, GAsyncResult *result, gpointer data) {
+  spawn_job_t *job = data;
+  GBytes *out = NULL;
+  GBytes *err = NULL;
+  GError *error = NULL;
+  g_subprocess_communicate_finish(G_SUBPROCESS(source), result, &out, &err, &error);
+  job->out = g_string_new("");
+  job->err = g_string_new("");
+  if (out) {
+    gsize len = 0;
+    const char *data_out = g_bytes_get_data(out, &len);
+    g_string_append_len(job->out, data_out, (gssize)MIN(len, (gsize)(1 << 20)));
+    g_bytes_unref(out);
+  }
+  if (err) {
+    gsize len = 0;
+    const char *data_err = g_bytes_get_data(err, &len);
+    g_string_append_len(job->err, data_err, (gssize)MIN(len, (gsize)(1 << 20)));
+    g_bytes_unref(err);
+  }
+  if (error) {
+    g_string_append(job->err, error->message);
+    g_clear_error(&error);
+  }
+  job->exited = 1;
+  job->status = g_subprocess_get_if_exited(job->proc) ? g_subprocess_get_exit_status(job->proc)
+                                                      : -1;
+  maybe_finish(job);
+}
+
+static void launch_subprocess(spawn_job_t *job, char **env) {
+  GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE;
+  if (job->stdin_data) {
+    flags |= G_SUBPROCESS_FLAGS_STDIN_PIPE;
+  }
+  GSubprocessLauncher *launcher = g_subprocess_launcher_new(flags);
+  g_subprocess_launcher_set_environ(launcher, env);
+  if (job->cwd) {
+    g_subprocess_launcher_set_cwd(launcher, job->cwd);
+  }
+  GError *error = NULL;
+  job->proc = g_subprocess_launcher_spawnv(launcher, (const char *const *)job->argv, &error);
+  g_object_unref(launcher);
+  if (!job->proc) {
+    const char *why = error ? error->message : "spawn failed";
+    spider_message(SPIDER_MSG_ERROR, "spawn %s: %s", job->argv[0], why);
+    if (job->done) {
+      job->done(-1, "", why, job->done_data);
+    } else {
+      spider_ui_flash(why);
+    }
+    g_clear_error(&error);
+    job_free(job);
+    return;
+  }
+  if (!g_running) {
+    g_running = g_hash_table_new(g_direct_hash, g_direct_equal);
+  }
+  g_hash_table_insert(g_running, GINT_TO_POINTER(job->id), job);
+  GBytes *input = job->stdin_data ? g_bytes_new(job->stdin_data, job->stdin_len) : NULL;
+  g_subprocess_communicate_async(job->proc, input, NULL, communicated, job);
+  if (input) {
+    g_bytes_unref(input);
+  }
+}
+#endif
 
 static void launch(spawn_job_t *job) {
   char **env = g_get_environ();
@@ -304,6 +471,12 @@ static void launch(spawn_job_t *job) {
     g_free(job->argv[0]);
     job->argv[0] = script;
 
+#ifdef _WIN32
+    wrap_windows_script(job);
+    job->fifo_path = g_strdup_printf("%s\\commands-%d-%d.txt", rundir, (int)getpid(), job->id);
+    g_file_set_contents(job->fifo_path, "", 0, NULL);
+    job->fifo_buf = g_string_new("");
+#else
     job->fifo_path = g_strdup_printf("%s/fifo-%d-%d", rundir, (int)getpid(), job->id);
     unlink(job->fifo_path);
     if (mkfifo(job->fifo_path, 0600) == 0) {
@@ -316,6 +489,7 @@ static void launch(spawn_job_t *job) {
         g_io_channel_unref(channel);
       }
     }
+#endif
     char *config_dir = g_build_filename(g_get_user_config_dir(), "spider", NULL);
     char *data_dir = g_build_filename(g_get_user_data_dir(), "spider", NULL);
     const char *downloads = spider_setting_get("downloads.dir", NULL);
@@ -356,11 +530,6 @@ static void launch(spawn_job_t *job) {
   }
   g_free(rundir);
 
-  GPid pid = 0;
-  int out_fd = -1;
-  int err_fd = -1;
-  int in_fd = -1;
-  GError *error = NULL;
   for (int i = 0; job->env_extra && job->env_extra[i]; i++) {
     char *eq = strchr(job->env_extra[i], '=');
     if (eq) {
@@ -369,6 +538,16 @@ static void launch(spawn_job_t *job) {
       g_free(key);
     }
   }
+#ifdef _WIN32
+  launch_subprocess(job, env);
+  g_strfreev(env);
+}
+#else
+  GPid pid = 0;
+  int out_fd = -1;
+  int err_fd = -1;
+  int in_fd = -1;
+  GError *error = NULL;
   int ok = g_spawn_async_with_pipes(job->cwd, job->argv, env,
                                     G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL,
                                     &pid, job->stdin_data ? &in_fd : NULL, &out_fd, &err_fd,
@@ -406,6 +585,7 @@ static void launch(spawn_job_t *job) {
   watch_stream(job, err_fd, 0);
   g_child_watch_add(pid, child_exited, job);
 }
+#endif
 
 static void job_piece_done(spawn_job_t *job) {
   if (--job->pending > 0) {
@@ -625,8 +805,23 @@ int spider_spawn_argv(char **argv, const spider_spawn_opts_t *opts, spider_spawn
 
 int spider_spawn_kill(int id, int sig) {
   spawn_job_t *job = g_running ? g_hash_table_lookup(g_running, GINT_TO_POINTER(id)) : NULL;
+#ifdef _WIN32
+  if (!job || job->exited) {
+    return 0;
+  }
+#else
   if (!job || job->exited || job->pid <= 0) {
     return 0;
   }
+#endif
+#ifdef _WIN32
+  (void)sig;
+  if (!job->proc) {
+    return 0;
+  }
+  g_subprocess_force_exit(job->proc);
+  return 1;
+#else
   return kill(job->pid, sig > 0 ? sig : SIGTERM) == 0;
+#endif
 }

@@ -513,7 +513,7 @@ void spider_try_boot(void) {
   booted = 1;
   spider_config_load();
   spider_settings_go_live();
-  g_idle_add(emit_startup, NULL);
+  g_idle_add_full(G_PRIORITY_DEFAULT, emit_startup, NULL, NULL);
   spider_adblock_start();
   spider_home_url();
   spider_apply_cookies();

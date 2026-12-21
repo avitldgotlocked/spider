@@ -3,9 +3,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 void spider_exe_dir(char *out, size_t out_len) {
+#ifdef _WIN32
+  wchar_t wide[4096];
+  DWORD n = GetModuleFileNameW(NULL, wide, G_N_ELEMENTS(wide));
+  char *path = n > 0 && n < G_N_ELEMENTS(wide) ? g_utf16_to_utf8((const gunichar2 *)wide, n, NULL, NULL, NULL) : NULL;
+  if (!path) {
+    snprintf(out, out_len, ".");
+    return;
+  }
+  char *dir = g_path_get_dirname(path);
+  snprintf(out, out_len, "%s", dir);
+  g_free(dir);
+  g_free(path);
+#else
   char buf[4096];
   ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
   if (n < 0) {
@@ -18,6 +35,7 @@ void spider_exe_dir(char *out, size_t out_len) {
     *slash = '\0';
   }
   snprintf(out, out_len, "%s", buf);
+#endif
 }
 
 cef_string_t spider_cef_string(const char *utf8) {

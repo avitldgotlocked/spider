@@ -7,6 +7,13 @@
 
 #include <glib.h>
 #include <SDL.h>
+#include <time.h>
+
+#ifdef _WIN32
+#define localtime_r(when, out) (localtime_s((out), (when)) == 0 ? (out) : NULL)
+#define SDL_GetPrimarySelectionText SDL_GetClipboardText
+#define SDL_SetPrimarySelectionText SDL_SetClipboardText
+#endif
 
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_browser_capi.h"
@@ -141,6 +148,9 @@ struct spider_client {
   char *favicon_url;
   SDL_Texture *favicon;
   char *pending_url;
+  int load_error;
+  char *load_error_text;
+  char *load_error_url;
   int first_load_done;
   int id;
   int is_private;
@@ -184,6 +194,8 @@ typedef struct {
 void spider_command_register(const char *name, spider_cmd_fn fn, const char *help, int flags,
                              void *data, void (*destroy)(void *data));
 void spider_command_unregister_flagged(int flags);
+void spider_command_unregister_matching(int (*match)(const spider_cmd_t *cmd, void *ctx),
+                                        void *ctx);
 void spider_command_unregister(const char *name);
 const spider_cmd_t *spider_command_find(const char *name);
 void spider_run_command_count(spider_client_t *client, const char *line, int count);
@@ -196,7 +208,7 @@ void spider_userfree_free(cef_string_userfree_t str);
 void spider_exec_js(cef_browser_t *browser, const char *js);
 void spider_normalize_url(const char *text, char *out, size_t out_len);
 
-typedef enum { SPIDER_LAYER_SAVED = 0, SPIDER_LAYER_SESSION } spider_layer_t;
+typedef enum { SPIDER_LAYER_SAVED = 0, SPIDER_LAYER_SESSION, SPIDER_LAYER_THEME } spider_layer_t;
 
 enum {
   SPIDER_SETTING_PER_HOST = 1 << 0,
@@ -249,6 +261,25 @@ char *spider_adblock_lists_text(void);
 GPtrArray *spider_adblock_parse_lists(const char *spec);
 char **spider_setting_host_list(const char *name, const char *value);
 const char *spider_setting_help(const char *name);
+
+typedef struct {
+  const char *name;
+  const char *type;
+  const char *def;
+  const char *choices;
+  const char *help;
+  int flags;
+} spider_setting_info_t;
+
+int spider_setting_info(const char *name, spider_setting_info_t *out);
+
+void spider_settings_page_open(spider_client_t *client, const char *section);
+int spider_settings_page_message(spider_client_t *client, const char *message);
+int spider_settings_page_url_is(const char *url);
+void spider_settings_page_load(void);
+int spider_settings_page_recording(void);
+void spider_settings_page_record_set(const char *name, const char *value);
+void spider_settings_page_record_engine(const char *name, const char *url, const char *suggest);
 const char *spider_settings_error(void);
 void spider_settings_go_live(void);
 void spider_settings_clear_layer(spider_layer_t layer);
@@ -261,6 +292,7 @@ void spider_config_reload(void);
 int spider_setting_define(const char *name, const char *type, const char *def,
                           const char *choices, int flags, const char *help);
 void spider_settings_undefine_user(void);
+void spider_setting_undefine(const char *name);
 int spider_setting_is_user(const char *name);
 char *spider_json_string(const char *text);
 int spider_compare_strv(gconstpointer a, gconstpointer b);
@@ -288,7 +320,28 @@ int spider_lua_has_completion(const char *command);
 void spider_lua_complete(const char *command, const char *text, spider_match_add_fn add,
                          void *data);
 void spider_lua_storage_save_all(void);
-char *spider_lua_plugins_text(void);
+int spider_same_owner(const char *a, const char *b);
+
+enum {
+  SPIDER_OWNED_RULE = 1,
+  SPIDER_OWNED_ENGINE,
+  SPIDER_OWNED_KEYWORD,
+  SPIDER_OWNED_SETTING
+};
+
+void spider_plugins_load_all(void);
+void spider_plugins_shutdown(void);
+void spider_plugins_track(const char *owner, int kind, const char *name, int id);
+char *spider_plugins_text(void);
+int spider_plugin_action(const char *action, const char *id, char *err, size_t errlen);
+void spider_plugin_request(const char *action, const char *id);
+void spider_plugins_complete(const char *stem, spider_match_add_fn add, void *data);
+
+void spider_themes_apply(void);
+int spider_theme_exists(const char *name);
+GPtrArray *spider_themes_list(void);
+char *spider_themes_text(void);
+void spider_themes_complete(const char *stem, spider_match_add_fn add, void *data);
 int spider_lua_emit3(const char *event, spider_client_t *tab, const char *a, const char *b,
                      const char *c, char **out_string);
 
@@ -331,6 +384,10 @@ int spider_bind_set_mode(const char *mode, const char *keys, const char *command
                          const char *help);
 void spider_unbind(const char *keys);
 int spider_unbind_mode(const char *mode, const char *keys);
+int spider_bind_set_owned(const char *mode, const char *keys, const char *command,
+                          const char *help, const char *owner);
+int spider_unbind_owned(const char *mode, const char *keys, const char *owner);
+void spider_bind_drop_owner(const char *owner);
 int spider_bind_set_saved(const char *mode, const char *keys, const char *command);
 int spider_unbind_saved(const char *mode, const char *keys);
 int spider_bind_parse(const char *text, char **buf, char **mode, char **keys, char **command);
@@ -415,10 +472,13 @@ void spider_ui_set_progress(double progress);
 void spider_ui_hint_add(char ch);
 void spider_ui_hint_back(void);
 const char *spider_ui_hint(void);
-unsigned long spider_ui_native_window(void);
+uintptr_t spider_ui_native_window(void);
 void spider_ui_page_rect(int *x, int *y, int *w, int *h);
+char *spider_error_page_script(int code, const char *error_text, const char *url);
+void spider_perf_toggle(void);
+void spider_perf_pump(Uint64 ticks);
 void spider_ui_update_page(spider_client_t *client, int popup, const void *buffer,
-                           int width, int height);
+                           int width, int height, const cef_rect_t *dirty, size_t dirty_count);
 void spider_ui_popup_bounds(spider_client_t *client, int x, int y, int w, int h,
                             int show);
 void spider_ui_set_cursor(int cef_cursor);

@@ -6,10 +6,11 @@
 
 #include <lauxlib.h>
 #include <lua.h>
-#include <lualib.h>
+#include <luakit/luakit.h>
 
 #include "lua_internal.h"
 
+static luakit_t *g_kit = NULL;
 static lua_State *L = NULL;
 static int g_depth = 0;
 static int g_source_pending = 0;
@@ -21,14 +22,14 @@ static const char *k_events[] = {"startup",      "load_started",  "load_finished
                                  "key",          "navigate",      "download_finished",
                                  "setting_changed", "download_started", "popup",
                                  "permission_request", "hint_followed", "prompt_submitted",
-                                 "quit", NULL};
+                                 "quit", "theme_changed", "plugin_loaded", "plugin_unloaded",
+                                 NULL};
 
-#define HOOKS_KEY "spider.hooks"
 #define OWNER_KEY "spider.owner"
 #define TAB_META "spider.tab"
 
-static char *g_current_plugin = NULL;
 static int g_generation = 0;
+static GHashTable *g_epochs = NULL;
 
 static int traceback(lua_State *s) {
   const char *msg = lua_tostring(s, 1);
@@ -39,38 +40,51 @@ static int traceback(lua_State *s) {
   return 1;
 }
 
-static void report_owner(const char *where, const char *owner) {
-  const char *err = lua_tostring(L, -1);
-  if (owner) {
-    spider_message(SPIDER_MSG_ERROR, "lua [%s] %s: %s", owner, where, err ? err : "(error)");
-  } else {
-    spider_message(SPIDER_MSG_ERROR, "lua %s: %s", where, err ? err : "(error)");
-  }
+static void flash_error(const char *prefix, const char *err) {
   char flash[256];
   const char *line = err ? err : "error";
   const char *nl = strchr(line, '\n');
   int n = nl ? (int)(nl - line) : (int)strlen(line);
-  snprintf(flash, sizeof(flash), "lua%s%s%s: %.*s", owner ? " [" : "", owner ? owner : "",
-           owner ? "]" : "", n > 200 ? 200 : n, line);
+  snprintf(flash, sizeof(flash), "%s: %.*s", prefix, n > 200 ? 200 : n, line);
   spider_ui_flash(flash);
+}
+
+static void report_owner(const char *where, const char *owner) {
+  const char *err = lua_tostring(L, -1);
+  char prefix[160];
+  if (owner) {
+    snprintf(prefix, sizeof(prefix), "lua [%s]", owner);
+    spider_message(SPIDER_MSG_ERROR, "lua [%s] %s: %s", owner, where, err ? err : "(error)");
+  } else {
+    snprintf(prefix, sizeof(prefix), "lua");
+    spider_message(SPIDER_MSG_ERROR, "lua %s: %s", where, err ? err : "(error)");
+  }
+  flash_error(prefix, err);
   lua_pop(L, 1);
 }
 
-static void report(const char *where) {
-  report_owner(where, g_current_plugin);
+static void on_kit_error(luakit_t *kit, luakit_status_t status, const char *message,
+                         void *data) {
+  (void)kit, (void)status, (void)data;
+  spider_message(SPIDER_MSG_ERROR, "lua: %s", message ? message : "(error)");
+  flash_error("lua", message);
+}
+
+const char *spider_lua_fn_owner(lua_State *s, int idx) {
+  idx = lua_absindex(s, idx);
+  if (lua_type(s, idx) != LUA_TFUNCTION) {
+    return NULL;
+  }
+  lua_getfield(s, LUA_REGISTRYINDEX, OWNER_KEY);
+  lua_pushvalue(s, idx);
+  lua_rawget(s, -2);
+  const char *owner = lua_tostring(s, -1);
+  lua_pop(s, 2);
+  return owner;
 }
 
 static const char *owner_of(int idx) {
-  idx = lua_absindex(L, idx);
-  if (lua_type(L, idx) != LUA_TFUNCTION) {
-    return NULL;
-  }
-  lua_getfield(L, LUA_REGISTRYINDEX, OWNER_KEY);
-  lua_pushvalue(L, idx);
-  lua_rawget(L, -2);
-  const char *owner = lua_tostring(L, -1);
-  lua_pop(L, 2);
-  return owner;
+  return spider_lua_fn_owner(L, idx);
 }
 
 static int pcall(int nargs, int nresults, const char *where) {
@@ -83,7 +97,7 @@ static int pcall(int nargs, int nresults, const char *where) {
   g_depth--;
   lua_remove(L, base);
   if (rc != LUA_OK) {
-    report_owner(where, owner ? owner : g_current_plugin);
+    report_owner(where, owner);
     g_free(owner);
     return 0;
   }
@@ -99,22 +113,52 @@ int spider_lua_generation(void) {
   return g_generation;
 }
 
-const char *spider_lua_current_plugin(void) {
-  return g_current_plugin;
+luakit_t *spider_lua_kit(void) {
+  return g_kit;
 }
 
-void spider_lua_set_current_plugin(const char *name) {
-  g_free(g_current_plugin);
-  g_current_plugin = name ? g_strdup(name) : NULL;
+void spider_lua_enter(void) {
+  g_depth++;
+}
+
+void spider_lua_leave(void) {
+  g_depth--;
+}
+
+const char *spider_lua_owner(lua_State *s) {
+  return s ? luakit_plugin_current(s) : NULL;
+}
+
+int spider_lua_owner_epoch(const char *owner) {
+  if (!owner || !g_epochs) {
+    return 0;
+  }
+  return GPOINTER_TO_INT(g_hash_table_lookup(g_epochs, owner));
+}
+
+void spider_lua_owner_bump(const char *owner) {
+  if (!owner) {
+    return;
+  }
+  if (!g_epochs) {
+    g_epochs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  }
+  int epoch = spider_lua_owner_epoch(owner) + 1;
+  g_hash_table_replace(g_epochs, g_strdup(owner), GINT_TO_POINTER(epoch));
+}
+
+int spider_same_owner(const char *a, const char *b) {
+  return a && b && strcmp(a, b) == 0;
 }
 
 int spider_lua_ref_fn(lua_State *s, int idx) {
   luaL_checktype(s, idx, LUA_TFUNCTION);
   idx = lua_absindex(s, idx);
-  if (g_current_plugin) {
+  const char *owner = spider_lua_owner(s);
+  if (owner) {
     lua_getfield(s, LUA_REGISTRYINDEX, OWNER_KEY);
     lua_pushvalue(s, idx);
-    lua_pushstring(s, g_current_plugin);
+    lua_pushstring(s, owner);
     lua_rawset(s, -3);
     lua_pop(s, 1);
   }
@@ -150,6 +194,12 @@ void spider_lua_push_tab(lua_State *s, spider_client_t *client) {
 
 static void push_tab(spider_client_t *client) {
   spider_lua_push_tab(L, client);
+}
+
+static void push_tab_id(lua_State *s, void *data) {
+  int *id = lua_newuserdatauv(s, sizeof(int), 0);
+  *id = GPOINTER_TO_INT(data);
+  luaL_setmetatable(s, TAB_META);
 }
 
 spider_client_t *spider_lua_check_tab(lua_State *s, int idx) {
@@ -259,13 +309,16 @@ static const luaL_Reg k_tab_methods[] = {
 
 typedef struct {
   int ref;
+  int generation;
+  char *owner;
 } lua_fn_t;
 
 static void lua_fn_destroy(void *data) {
   lua_fn_t *fn = data;
-  if (L && fn->ref != LUA_NOREF) {
+  if (L && fn->ref != LUA_NOREF && fn->generation == g_generation) {
     luaL_unref(L, LUA_REGISTRYINDEX, fn->ref);
   }
+  g_free(fn->owner);
   g_free(fn);
 }
 
@@ -288,7 +341,14 @@ static void lua_fn_command(spider_client_t *client, const char *arg, int count, 
 static lua_fn_t *new_fn(lua_State *s, int idx) {
   lua_fn_t *fn = g_new0(lua_fn_t, 1);
   fn->ref = spider_lua_ref_fn(s, idx);
+  fn->generation = g_generation;
+  fn->owner = g_strdup(spider_lua_owner(s));
   return fn;
+}
+
+static int command_owned_by(const spider_cmd_t *cmd, void *ctx) {
+  return cmd->destroy == lua_fn_destroy && cmd->data &&
+         spider_same_owner(((lua_fn_t *)cmd->data)->owner, ctx);
 }
 
 static const char *opt_field_string_impl(lua_State *s, int idx, const char *key) {
@@ -377,12 +437,12 @@ static int l_bind(lua_State *s) {
     lua_fn_t *fn = new_fn(s, 2);
     spider_command_register(name, lua_fn_command, help ? help : "(lua)",
                             SPIDER_CMD_USER | SPIDER_CMD_HIDDEN, fn, lua_fn_destroy);
-    if (!spider_bind_set_mode(mode, keys, name, help)) {
+    if (!spider_bind_set_owned(mode, keys, name, help, spider_lua_owner(s))) {
       return luaL_error(s, "unknown mode: %s", mode);
     }
   } else {
     const char *command = luaL_checkstring(s, 2);
-    if (!spider_bind_set_mode(mode, keys, command, help)) {
+    if (!spider_bind_set_owned(mode, keys, command, help, spider_lua_owner(s))) {
       return luaL_error(s, "unknown mode: %s", mode);
     }
   }
@@ -392,7 +452,7 @@ static int l_bind(lua_State *s) {
 static int l_unbind(lua_State *s) {
   const char *keys = luaL_checkstring(s, 1);
   const char *mode = lua_type(s, 2) == LUA_TTABLE ? opt_field_string(s, 2, "mode") : NULL;
-  if (!spider_unbind_mode(mode, keys)) {
+  if (!spider_unbind_owned(mode, keys, spider_lua_owner(s))) {
     return luaL_error(s, "unknown mode: %s", mode);
   }
   return 0;
@@ -429,6 +489,9 @@ static int l_set(lua_State *s) {
   spider_layer_t layer = save ? SPIDER_LAYER_SAVED : SPIDER_LAYER_SESSION;
   if (!spider_setting_set(name, host, value, layer)) {
     return luaL_error(s, "%s", spider_settings_error());
+  }
+  if (spider_settings_page_recording() && !host && !save) {
+    spider_settings_page_record_set(name, value);
   }
   if (save) {
     spider_config_save();
@@ -467,6 +530,9 @@ static int l_keyword(lua_State *s) {
   const char *word = luaL_checkstring(s, 1);
   const char *url = luaL_optstring(s, 2, NULL);
   spider_keyword_set(word, url, SPIDER_LAYER_SESSION);
+  if (url) {
+    spider_plugins_track(spider_lua_owner(s), SPIDER_OWNED_KEYWORD, word, 0);
+  }
   return 0;
 }
 
@@ -485,54 +551,8 @@ static int l_on(lua_State *s) {
   if (!known_event(event)) {
     return luaL_error(s, "unknown event: %s", event);
   }
-  lua_getfield(s, LUA_REGISTRYINDEX, HOOKS_KEY);
-  if (lua_getfield(s, -1, event) != LUA_TTABLE) {
-    lua_pop(s, 1);
-    lua_newtable(s);
-    lua_pushvalue(s, -1);
-    lua_setfield(s, -3, event);
-  }
-  lua_Integer n = (lua_Integer)luaL_len(s, -1) + 1;
-  lua_pushvalue(s, 2);
-  lua_rawseti(s, -2, n);
-  lua_pop(s, 2);
   spider_lua_unref(spider_lua_ref_fn(s, 2));
-  lua_createtable(s, 2, 0);
-  lua_pushstring(s, event);
-  lua_rawseti(s, -2, 1);
-  lua_pushvalue(s, 2);
-  lua_rawseti(s, -2, 2);
-  return 1;
-}
-
-static int l_off(lua_State *s) {
-  luaL_checktype(s, 1, LUA_TTABLE);
-  lua_rawgeti(s, 1, 1);
-  const char *event = lua_tostring(s, -1);
-  lua_rawgeti(s, 1, 2);
-  if (!event) {
-    return 0;
-  }
-  lua_getfield(s, LUA_REGISTRYINDEX, HOOKS_KEY);
-  if (lua_getfield(s, -1, event) != LUA_TTABLE) {
-    return 0;
-  }
-  lua_Integer n = (lua_Integer)luaL_len(s, -1);
-  for (lua_Integer i = 1; i <= n; i++) {
-    lua_rawgeti(s, -1, i);
-    int same = lua_rawequal(s, -1, -4);
-    lua_pop(s, 1);
-    if (same) {
-      for (lua_Integer j = i; j < n; j++) {
-        lua_rawgeti(s, -1, j + 1);
-        lua_rawseti(s, -2, j);
-      }
-      lua_pushnil(s);
-      lua_rawseti(s, -2, n);
-      break;
-    }
-  }
-  return 0;
+  return luakit_lua_event_on(s);
 }
 
 static int l_tabs(lua_State *s) {
@@ -595,7 +615,13 @@ typedef struct {
   int repeat;
   int generation;
   guint source;
+  char *owner;
 } lua_timer_t;
+
+static void timer_free(lua_timer_t *t) {
+  g_free(t->owner);
+  g_free(t);
+}
 
 static GHashTable *g_timers = NULL;
 
@@ -609,7 +635,7 @@ static gboolean timer_fire(gpointer data) {
   lua_timer_t *t = data;
   if (!L || t->generation != g_generation) {
     timer_forget(t);
-    g_free(t);
+    timer_free(t);
     return G_SOURCE_REMOVE;
   }
   lua_rawgeti(L, LUA_REGISTRYINDEX, t->ref);
@@ -624,7 +650,7 @@ static gboolean timer_fire(gpointer data) {
   if (!keep) {
     spider_lua_unref(t->ref);
     timer_forget(t);
-    g_free(t);
+    timer_free(t);
     return G_SOURCE_REMOVE;
   }
   return G_SOURCE_CONTINUE;
@@ -635,6 +661,7 @@ static guint start_timer(lua_State *s, lua_Integer ms, int fn_idx, int repeat) {
   t->ref = spider_lua_ref_fn(s, fn_idx);
   t->repeat = repeat;
   t->generation = g_generation;
+  t->owner = g_strdup(spider_lua_owner(s));
   t->source = g_timeout_add((guint)(ms < 0 ? 0 : ms), timer_fire, t);
   if (!g_timers) {
     g_timers = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -659,7 +686,7 @@ static int l_cancel_timer(lua_State *s) {
   g_source_remove(id);
   g_hash_table_remove(g_timers, GUINT_TO_POINTER(id));
   spider_lua_unref(t->ref);
-  g_free(t);
+  timer_free(t);
   lua_pushboolean(s, 1);
   return 1;
 }
@@ -688,7 +715,32 @@ static int l_clipboard_set(lua_State *s) {
   return 0;
 }
 
-static void theme_walk(lua_State *s, int idx, const char *prefix) {
+static const char *scalar_value(lua_State *s, int idx, char *buf, size_t len) {
+  switch (lua_type(s, idx)) {
+  case LUA_TBOOLEAN:
+    return lua_toboolean(s, idx) ? "true" : "false";
+  case LUA_TNUMBER:
+    if (lua_isinteger(s, idx)) {
+      snprintf(buf, len, "%lld", (long long)lua_tointeger(s, idx));
+    } else {
+      g_ascii_formatd(buf, (gint)len, "%g", lua_tonumber(s, idx));
+    }
+    return buf;
+  case LUA_TSTRING:
+    return lua_tostring(s, idx);
+  default:
+    return NULL;
+  }
+}
+
+static int theme_meta_key(const char *key) {
+  return strcmp(key, "name") == 0 || strcmp(key, "author") == 0 ||
+         strcmp(key, "description") == 0 || strcmp(key, "base") == 0;
+}
+
+int spider_lua_theme_walk(lua_State *s, int idx, const char *prefix, spider_layer_t layer,
+                          int skip_meta, GString *errors) {
+  int failed = 0;
   idx = lua_absindex(s, idx);
   lua_pushnil(s);
   while (lua_next(s, idx)) {
@@ -698,33 +750,55 @@ static void theme_walk(lua_State *s, int idx, const char *prefix) {
     }
     const char *key = lua_tostring(s, -2);
     char path[256];
+    if (!prefix[0] && skip_meta && theme_meta_key(key)) {
+      lua_pop(s, 1);
+      continue;
+    }
     if (!prefix[0] && (strcmp(key, "fonts") == 0 || strcmp(key, "font") == 0)) {
       snprintf(path, sizeof(path), "fonts");
+    } else if (!prefix[0] && strcmp(key, "colors") == 0) {
+      snprintf(path, sizeof(path), "colors");
     } else if (!prefix[0]) {
       snprintf(path, sizeof(path), "colors.%s", key);
     } else {
       snprintf(path, sizeof(path), "%s.%s", prefix, key);
     }
     if (lua_type(s, -1) == LUA_TTABLE) {
-      theme_walk(s, -1, path);
+      failed += spider_lua_theme_walk(s, -1, path, layer, 0, errors);
     } else {
       char buf[64];
-      const char *value = value_string(s, -1, buf, sizeof(buf));
+      const char *value = scalar_value(s, -1, buf, sizeof(buf));
       if (!spider_setting_exists(path) &&
           (strcmp(key, "normal") == 0 || strcmp(key, "_") == 0) && prefix[0]) {
         snprintf(path, sizeof(path), "%s", prefix);
       }
-      if (!spider_setting_set(path, NULL, value, SPIDER_LAYER_SESSION)) {
-        luaL_error(s, "theme: %s", spider_settings_error());
+      if (!value) {
+        if (errors && !failed) {
+          g_string_append_printf(errors, "%s: expected a string, number or boolean", path);
+        }
+        failed++;
+      } else if (!spider_setting_set(path, NULL, value, layer)) {
+        if (errors && !failed) {
+          g_string_append(errors, spider_settings_error());
+        }
+        failed++;
       }
     }
     lua_pop(s, 1);
   }
+  return failed;
 }
 
 static int l_theme(lua_State *s) {
   luaL_checktype(s, 1, LUA_TTABLE);
-  theme_walk(s, 1, "");
+  GString *errors = g_string_new("");
+  int failed = spider_lua_theme_walk(s, 1, "", SPIDER_LAYER_SESSION, 0, errors);
+  if (failed) {
+    lua_pushfstring(s, "theme: %s", errors->str);
+    g_string_free(errors, TRUE);
+    return lua_error(s);
+  }
+  g_string_free(errors, TRUE);
   return 0;
 }
 
@@ -758,6 +832,17 @@ static int l_config_dir(lua_State *s) {
   return 1;
 }
 
+static int l_theme_files(lua_State *s) {
+  GPtrArray *names = spider_themes_list();
+  lua_createtable(s, (int)names->len, 0);
+  for (guint i = 0; i < names->len; i++) {
+    lua_pushstring(s, g_ptr_array_index(names, i));
+    lua_rawseti(s, -2, (lua_Integer)i + 1);
+  }
+  g_ptr_array_free(names, TRUE);
+  return 1;
+}
+
 static const luaL_Reg k_spider[] = {
     {"cmd", l_cmd},
     {"command", l_command},
@@ -767,7 +852,7 @@ static const luaL_Reg k_spider[] = {
     {"get", l_get},
     {"keyword", l_keyword},
     {"on", l_on},
-    {"off", l_off},
+    {"off", luakit_lua_event_off},
     {"tabs", l_tabs},
     {"current_tab", l_current_tab},
     {"open", l_open},
@@ -777,6 +862,8 @@ static const luaL_Reg k_spider[] = {
     {"after", l_after},
     {"cancel_timer", l_cancel_timer},
     {"theme", l_theme},
+    {"theme_get", luakit_lua_theme_get},
+    {"themes", l_theme_files},
     {"settings", l_settings},
     {"mode", l_mode},
     {"messages", l_messages},
@@ -786,20 +873,12 @@ static const luaL_Reg k_spider[] = {
 static const luaL_Reg k_clipboard[] = {
     {"get", l_clipboard_get}, {"set", l_clipboard_set}, {NULL, NULL}};
 
-static int open_spider(lua_State *s) {
-  luaL_newlib(s, k_spider);
-  luaL_newlib(s, k_clipboard);
-  lua_setfield(s, -2, "clipboard");
-  lua_pushstring(s, "0.3");
-  lua_setfield(s, -2, "version");
-  spider_lua_push_null(s);
-  lua_setfield(s, -2, "null");
-  luaL_getmetatable(s, TAB_META);
-  lua_getfield(s, -1, "__index");
-  lua_remove(s, -2);
-  spider_lua_ext_open(s, lua_absindex(s, -2), lua_absindex(s, -1));
-  lua_pop(s, 1);
-  return 1;
+static int spider_index(lua_State *s) {
+  const char *key = lua_tostring(s, 2);
+  if (!key || strcmp(key, "plugin") != 0) {
+    return 0;
+  }
+  return spider_plugins_push_current(s);
 }
 
 static void set_package_path(void) {
@@ -816,16 +895,45 @@ static void set_package_path(void) {
   g_free(dir);
 }
 
+static int open_spider(void) {
+  if (luakit_register_namespace(g_kit, "spider", k_spider) != LUAKIT_OK ||
+      luakit_register_namespace(g_kit, "spider.clipboard", k_clipboard) != LUAKIT_OK ||
+      !spider_plugins_register(g_kit)) {
+    return 0;
+  }
+  lua_getglobal(L, "spider");
+  int spider = lua_gettop(L);
+  lua_pushstring(L, SPIDER_VERSION_STRING);
+  lua_setfield(L, spider, "version");
+  spider_lua_push_null(L);
+  lua_setfield(L, spider, "null");
+  lua_createtable(L, 0, 1);
+  lua_pushcfunction(L, spider_index);
+  lua_setfield(L, -2, "__index");
+  lua_setmetatable(L, spider);
+  luaL_getmetatable(L, TAB_META);
+  lua_getfield(L, -1, "__index");
+  lua_remove(L, -2);
+  spider_lua_ext_open(L, spider, lua_absindex(L, -1));
+  lua_settop(L, spider - 1);
+  return 1;
+}
+
 static void create_state(void) {
-  L = luaL_newstate();
-  if (!L) {
+  luakit_options_t opts;
+  luakit_options_init(&opts);
+  opts.on_error = on_kit_error;
+  g_kit = luakit_new(&opts);
+  if (!g_kit) {
     spider_message(SPIDER_MSG_ERROR, "lua: cannot create state");
     return;
   }
-  luaL_openlibs(L);
+  L = luakit_state(g_kit);
   lua_newtable(L);
-  lua_setfield(L, LUA_REGISTRYINDEX, HOOKS_KEY);
-  lua_newtable(L);
+  lua_createtable(L, 0, 1);
+  lua_pushstring(L, "k");
+  lua_setfield(L, -2, "__mode");
+  lua_setmetatable(L, -2);
   lua_setfield(L, LUA_REGISTRYINDEX, OWNER_KEY);
 
   luaL_newmetatable(L, TAB_META);
@@ -837,37 +945,39 @@ static void create_state(void) {
   lua_setfield(L, -2, "__tostring");
   lua_pop(L, 1);
 
-  luaL_requiref(L, "spider", open_spider, 1);
-  lua_pop(L, 1);
+  if (!open_spider()) {
+    spider_message(SPIDER_MSG_ERROR, "lua: cannot register the spider API: %s",
+                   luakit_error(g_kit));
+  }
   set_package_path();
+  luakit_plugin_set_app_version(g_kit, SPIDER_VERSION_STRING);
+  luakit_plugin_set_unload_handler(g_kit, spider_plugins_on_unload, NULL);
 }
 
 int spider_lua_run_string(const char *code, const char *chunk) {
-  if (!L) {
+  if (!g_kit) {
     create_state();
   }
-  if (!L || !code) {
+  if (!g_kit || !code) {
     return 0;
   }
-  if (luaL_loadbuffer(L, code, strlen(code), chunk ? chunk : "=lua") != LUA_OK) {
-    report("load");
-    return 0;
-  }
-  return pcall(0, 0, chunk ? chunk : "chunk");
+  g_depth++;
+  luakit_status_t rc = luakit_run_string(g_kit, code, chunk ? chunk : "=lua");
+  g_depth--;
+  return rc == LUAKIT_OK;
 }
 
 int spider_lua_run_file(const char *path) {
-  if (!L) {
+  if (!g_kit) {
     create_state();
   }
-  if (!L || !path) {
+  if (!g_kit || !path) {
     return 0;
   }
-  if (luaL_loadfile(L, path) != LUA_OK) {
-    report("load");
-    return 0;
-  }
-  return pcall(0, 0, path);
+  g_depth++;
+  luakit_status_t rc = luakit_run_file(g_kit, path);
+  g_depth--;
+  return rc == LUAKIT_OK;
 }
 
 static char *init_path(void) {
@@ -875,10 +985,14 @@ static char *init_path(void) {
 }
 
 void spider_lua_init(void) {
-  if (L) {
+  if (g_kit) {
     return;
   }
   create_state();
+  if (!g_kit) {
+    return;
+  }
+  spider_settings_page_load();
   char *path = init_path();
   if (g_file_test(path, G_FILE_TEST_EXISTS)) {
     if (spider_lua_run_file(path)) {
@@ -886,13 +1000,41 @@ void spider_lua_init(void) {
     }
   }
   g_free(path);
-  spider_lua_load_plugins();
+  spider_plugins_load_all();
+  spider_themes_apply();
+}
+
+void spider_lua_drop_owner(const char *owner) {
+  if (!owner) {
+    return;
+  }
+  spider_lua_owner_bump(owner);
+  spider_command_unregister_matching(command_owned_by, (void *)owner);
+  spider_bind_drop_owner(owner);
+  if (g_timers) {
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    g_hash_table_iter_init(&iter, g_timers);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+      lua_timer_t *t = value;
+      if (spider_same_owner(t->owner, owner)) {
+        g_source_remove(GPOINTER_TO_UINT(key));
+        spider_lua_unref(t->ref);
+        timer_free(t);
+        g_hash_table_iter_remove(&iter);
+      }
+    }
+  }
 }
 
 void spider_lua_shutdown(void) {
-  if (!L) {
+  if (!g_kit) {
     return;
   }
+  g_depth++;
+  luakit_plugin_unload_all(g_kit);
+  g_depth--;
   g_generation++;
   spider_lua_ext_shutdown();
   if (g_timers) {
@@ -902,14 +1044,15 @@ void spider_lua_shutdown(void) {
     g_hash_table_iter_init(&iter, g_timers);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
       g_source_remove(GPOINTER_TO_UINT(key));
-      g_free(value);
+      timer_free(value);
     }
     g_hash_table_remove_all(g_timers);
   }
   spider_command_unregister_flagged(SPIDER_CMD_USER);
   spider_settings_undefine_user();
-  spider_lua_set_current_plugin(NULL);
-  lua_close(L);
+  spider_plugins_shutdown();
+  luakit_free(g_kit);
+  g_kit = NULL;
   L = NULL;
 }
 
@@ -937,56 +1080,55 @@ void spider_config_source(void) {
   spider_ui_flash("config sourced");
 }
 
+typedef struct {
+  int result;
+  int sawfalse;
+  char **out;
+} emit_acc_t;
+
+static int on_emit_result(luakit_t *kit, const luakit_value_t *values, size_t n, void *data) {
+  (void)kit;
+  emit_acc_t *acc = data;
+  if (n < 1) {
+    return LUAKIT_EVENT_CONTINUE;
+  }
+  if (values[0].type == LUAKIT_VALUE_BOOLEAN) {
+    if (values[0].value.boolean) {
+      acc->result = 1;
+    } else {
+      acc->sawfalse = 1;
+    }
+  } else if (values[0].type == LUAKIT_VALUE_STRING && acc->out && !*acc->out) {
+    *acc->out = g_strdup(values[0].value.string);
+  }
+  return LUAKIT_EVENT_CONTINUE;
+}
+
 int spider_lua_emit3(const char *event, spider_client_t *tab, const char *a, const char *b,
                      const char *c, char **out_string) {
   if (out_string) {
     *out_string = NULL;
   }
-  if (!L || !event) {
+  if (!g_kit || !event) {
     return 0;
   }
-  int top = lua_gettop(L);
-  lua_getfield(L, LUA_REGISTRYINDEX, HOOKS_KEY);
-  if (lua_getfield(L, -1, event) != LUA_TTABLE) {
-    lua_settop(L, top);
-    spider_lua_segments_event(event);
-    return 0;
-  }
-  const char *args[3] = {a, b, c};
+  const char *strings[3] = {a, b, c};
   int nstrings = c ? 3 : b ? 2 : a ? 1 : 0;
-  lua_Integer n = (lua_Integer)luaL_len(L, -1);
-  int result = 0;
-  int sawfalse = 0;
-  for (lua_Integer i = 1; i <= n; i++) {
-    if (lua_rawgeti(L, -1, i) != LUA_TFUNCTION) {
-      lua_pop(L, 1);
-      continue;
-    }
-    int nargs = 0;
-    if (tab || nstrings) {
-      push_tab(tab);
-      nargs++;
-    }
-    for (int k = 0; k < nstrings; k++) {
-      lua_pushstring(L, args[k] ? args[k] : "");
-      nargs++;
-    }
-    if (pcall(nargs, 1, event)) {
-      if (lua_type(L, -1) == LUA_TBOOLEAN) {
-        if (lua_toboolean(L, -1)) {
-          result = 1;
-        } else {
-          sawfalse = 1;
-        }
-      } else if (lua_type(L, -1) == LUA_TSTRING && out_string && !*out_string) {
-        *out_string = g_strdup(lua_tostring(L, -1));
-      }
-      lua_pop(L, 1);
-    }
+  luakit_value_t args[4];
+  size_t nargs = 0;
+  if (tab || nstrings) {
+    args[nargs++] = tab ? luakit_value_push(push_tab_id, GINT_TO_POINTER(tab->id))
+                        : luakit_value_nil();
   }
-  lua_settop(L, top);
+  for (int k = 0; k < nstrings; k++) {
+    args[nargs++] = luakit_value_string(strings[k] ? strings[k] : "");
+  }
+  emit_acc_t acc = {0, 0, out_string};
+  g_depth++;
+  luakit_event_emit_results(g_kit, event, args, nargs, on_emit_result, &acc);
+  g_depth--;
   spider_lua_segments_event(event);
-  return sawfalse ? -1 : result;
+  return acc.sawfalse ? -1 : acc.result;
 }
 
 int spider_lua_emit(const char *event, spider_client_t *tab, const char *a, const char *b) {
@@ -995,7 +1137,7 @@ int spider_lua_emit(const char *event, spider_client_t *tab, const char *a, cons
 
 void spider_lua_setting_changed(const char *name, const char *host) {
   static int busy = 0;
-  if (!L || busy) {
+  if (!g_kit || busy) {
     return;
   }
   busy = 1;

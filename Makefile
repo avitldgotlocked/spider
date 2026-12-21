@@ -18,7 +18,7 @@ BUILD_TYPE ?= Release
 BUILD ?= build
 JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: all run install uninstall clean distclean
+.PHONY: all run install uninstall clean distclean windows packages
 
 CONFIGURE = cmake -S . -B $(BUILD) -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
 	-DCMAKE_INSTALL_PREFIX=$(PREFIX) -DSPIDER_LAUNCHER_DIR=$(BINDIR) -DSPIDER_SHARE_DIR=$(SHAREDIR)
@@ -52,3 +52,9 @@ clean:
 
 distclean:
 	rm -rf $(BUILD)
+
+windows:
+	packaging/build-windows.sh
+
+packages:
+	packaging/build-packages.sh
