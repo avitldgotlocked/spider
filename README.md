@@ -40,6 +40,10 @@ You can find these in the [releases section](https://sourceror.xyz/avitld/spider
 
 On Windows, your configuration, `init.lua`, plugins and themes live in `%LOCALAPPDATA%\spider\`.
 
+### Note for Windows users
+
+On Windows, rendering is done by the CPU as the feature of using the GPU is broken on Windows.
+
 ### Compiling from source
 
 On Linux, first install what spider needs to build.
