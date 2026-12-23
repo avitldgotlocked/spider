@@ -64,10 +64,3 @@ void spider_show_messages(void) {
   spider_ui_panel_scroll(1 << 20);
   g_free(text);
 }
-
-const char *spider_messages_last(void) {
-  if (g_count == 0) {
-    return NULL;
-  }
-  return g_ring[(g_start + g_count - 1) % SPIDER_MESSAGES_MAX].text;
-}

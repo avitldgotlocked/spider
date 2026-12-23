@@ -24,6 +24,17 @@ static char *theme_path(const char *name) {
   return path;
 }
 
+static int resolve_theme(luakit_t *kit, const char *name, char *path, size_t size, void *data) {
+  (void)kit, (void)data;
+  char *candidate = theme_path(name);
+  int found = g_file_test(candidate, G_FILE_TEST_IS_REGULAR);
+  if (found) {
+    snprintf(path, size, "%s", candidate);
+  }
+  g_free(candidate);
+  return found;
+}
+
 static void walk_effective(luakit_t *kit, const char *name) {
   spider_settings_clear_layer(SPIDER_LAYER_THEME);
   if (luakit_theme_push_table(kit, NULL) != LUAKIT_OK) {
@@ -56,27 +67,13 @@ void spider_themes_apply(void) {
     spider_lua_leave();
     return;
   }
+  luakit_theme_set_resolver(kit, resolve_theme, NULL);
   char *path = theme_path(name);
-  if (luakit_theme_load(kit, path) != LUAKIT_OK) {
-    g_free(path);
-    spider_lua_leave();
-    return;
-  }
+  luakit_status_t rc = luakit_theme_load(kit, path);
   g_free(path);
-  const char *base = NULL;
-  char *base_copy = NULL;
-  if (luakit_theme_lookup_string(kit, "base", &base) == LUAKIT_OK && base[0]) {
-    base_copy = g_strdup(base);
+  if (rc == LUAKIT_OK) {
+    walk_effective(kit, name);
   }
-  if (base_copy) {
-    char *base_path = theme_path(base_copy);
-    luakit_theme_load_base(kit, base_path);
-    g_free(base_path);
-    g_free(base_copy);
-  } else {
-    luakit_theme_clear_base(kit);
-  }
-  walk_effective(kit, name);
   spider_lua_leave();
 }
 

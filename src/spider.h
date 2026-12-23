@@ -217,7 +217,6 @@ enum {
 };
 
 int spider_setting_exists(const char *name);
-int spider_setting_per_host(const char *name);
 int spider_setting_set(const char *name, const char *host, const char *value,
                        spider_layer_t layer);
 const char *spider_setting_get(const char *name, const char *host);
@@ -260,7 +259,6 @@ int spider_adblock_host_allowed(const char *host);
 char *spider_adblock_lists_text(void);
 GPtrArray *spider_adblock_parse_lists(const char *spec);
 char **spider_setting_host_list(const char *name, const char *value);
-const char *spider_setting_help(const char *name);
 
 typedef struct {
   const char *name;
@@ -293,14 +291,12 @@ int spider_setting_define(const char *name, const char *type, const char *def,
                           const char *choices, int flags, const char *help);
 void spider_settings_undefine_user(void);
 void spider_setting_undefine(const char *name);
-int spider_setting_is_user(const char *name);
 char *spider_json_string(const char *text);
 int spider_compare_strv(gconstpointer a, gconstpointer b);
 
 typedef enum { SPIDER_MSG_INFO = 0, SPIDER_MSG_WARNING, SPIDER_MSG_ERROR } spider_msg_level_t;
 void spider_message(spider_msg_level_t level, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 char *spider_messages_text(void);
-const char *spider_messages_last(void);
 void spider_show_messages(void);
 
 void spider_lua_init(void);
@@ -335,6 +331,8 @@ void spider_plugins_track(const char *owner, int kind, const char *name, int id)
 char *spider_plugins_text(void);
 int spider_plugin_action(const char *action, const char *id, char *err, size_t errlen);
 void spider_plugin_request(const char *action, const char *id);
+void spider_plugin_install(const char *path);
+void spider_plugin_install_finish(int yes);
 void spider_plugins_complete(const char *stem, spider_match_add_fn add, void *data);
 
 void spider_themes_apply(void);
@@ -415,8 +413,10 @@ const char *spider_key_action(int index);
 char *spider_key_menu(void);
 void spider_session_save(void);
 void spider_session_freeze(void);
-int spider_session_exists(void);
 int spider_session_restore(int manual);
+int spider_session_keep_previous(void);
+int spider_session_restore_previous(void);
+void spider_session_drop_previous(void);
 void spider_set_startup_url(const char *url);
 void spider_set_startup_target(const char *target);
 const char *spider_startup_target(void);
@@ -444,7 +444,6 @@ void spider_ui_add_tab(spider_client_t *client);
 void spider_ui_remove_tab(spider_client_t *client);
 void spider_ui_select_tab(spider_client_t *client);
 void spider_ui_refresh(void);
-void spider_ui_flush(void);
 void spider_ui_show_prompt(spider_prompt_t prompt);
 void spider_ui_show_prompt_labeled(spider_prompt_t prompt, const char *label);
 void spider_ui_set_mode(spider_mode_t mode);
@@ -493,10 +492,8 @@ void spider_reload_bypass(spider_client_t *client);
 void spider_stop(spider_client_t *client);
 void spider_zoom(spider_client_t *client, int direction);
 void spider_zoom_factor(spider_client_t *client, double factor);
-void spider_copy_url(spider_client_t *client);
 void spider_find(spider_client_t *client, const char *text, int find_next);
 void spider_find_prev(spider_client_t *client);
-void spider_hints_start(spider_client_t *client);
 void spider_hints_start_action(spider_client_t *client, const char *action);
 void spider_hints_follow(spider_client_t *client, const char *key);
 void spider_hints_clear(spider_client_t *client);
@@ -676,7 +673,6 @@ int spider_login_decide(const char *const *users, const char *const *passes, int
 void spider_edit_field(spider_client_t *client);
 int spider_take_editor_title(spider_client_t *client, const char *title);
 void spider_bookmark_add(spider_client_t *client);
-void spider_show_bookmarks(void);
 void spider_show_downloads(void);
 void spider_show_logins(spider_client_t *client);
 void spider_save_login(spider_client_t *client, const char *spec);
@@ -701,7 +697,6 @@ void spider_ui_focus_browser(spider_client_t *client);
 void spider_resize_browser(spider_client_t *client);
 
 void spider_try_boot(void);
-void spider_tabs_restyle(void);
 spider_client_t *spider_tab_active(void);
 spider_client_t *spider_tab_by_id(int id);
 spider_client_t *spider_tab_for_browser(cef_browser_t *browser);
@@ -735,7 +730,6 @@ typedef struct {
 int spider_spawn_argv(char **argv, const spider_spawn_opts_t *opts, spider_spawn_done_fn done,
                       void *data);
 int spider_spawn_kill(int id, int sig);
-void spider_spawn(spider_client_t *client, const char *arg);
 void spider_spawn_count(spider_client_t *client, const char *arg, int count);
 int spider_spawn_message(spider_client_t *client, const char *message);
 void spider_tab_mute(spider_client_t *client);

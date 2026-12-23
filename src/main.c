@@ -150,6 +150,7 @@ static int spider_main(int argc, char **argv, cef_main_args_t *main_args, void *
       new_instance = 1;
     } else if (strcmp(arg, "--no-sandbox") == 0) {
       no_sandbox = 1;
+
     } else if (strcmp(arg, "--private") == 0) {
       target = "private";
     } else if (strcmp(arg, "--target") == 0 && i + 1 < argc) {

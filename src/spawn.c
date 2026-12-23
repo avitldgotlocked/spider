@@ -694,10 +694,6 @@ static gboolean job_timeout(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
-void spider_spawn(spider_client_t *client, const char *arg) {
-  spider_spawn_count(client, arg, 0);
-}
-
 void spider_spawn_count(spider_client_t *client, const char *arg, int count) {
   int userscript = 0;
   int output = 0;

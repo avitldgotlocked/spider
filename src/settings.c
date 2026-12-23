@@ -509,11 +509,6 @@ int spider_setting_exists(const char *name) {
   return find(name) != NULL;
 }
 
-int spider_setting_per_host(const char *name) {
-  setting_t *s = find(name);
-  return s && (s->flags & SPIDER_SETTING_PER_HOST);
-}
-
 int spider_setting_set(const char *name, const char *host, const char *value,
                        spider_layer_t layer) {
   g_error[0] = '\0';
@@ -625,11 +620,6 @@ int spider_setting_info(const char *name, spider_setting_info_t *out) {
   out->help = s->help ? s->help : "";
   out->flags = s->flags;
   return 1;
-}
-
-const char *spider_setting_help(const char *name) {
-  setting_t *s = find(name);
-  return s && s->help ? s->help : "";
 }
 
 int spider_settings_matching(const char *stem, const char **out, int max) {
@@ -1310,11 +1300,6 @@ void spider_setting_undefine(const char *name) {
   g_hash_table_remove(g_index, s->name);
   g_ptr_array_remove(g_extra, s);
   free_extra(s);
-}
-
-int spider_setting_is_user(const char *name) {
-  setting_t *s = find(name);
-  return s && (s->flags & SPIDER_SETTING_USER);
 }
 
 static void changed_adblock(const char *name, const char *host) {

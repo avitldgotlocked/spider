@@ -14,77 +14,32 @@
 
 #define L spider_lua_state()
 
-typedef struct {
-  int ref;
-  int generation;
-  int epoch;
-  char *owner;
-} pending_fn_t;
-
-static pending_fn_t *pending_new(lua_State *s, int idx) {
-  pending_fn_t *p = g_new0(pending_fn_t, 1);
-  p->ref = spider_lua_ref_fn(s, idx);
-  p->generation = spider_lua_generation();
-  p->owner = g_strdup(spider_lua_owner(s));
-  p->epoch = spider_lua_owner_epoch(p->owner);
-  return p;
-}
-
-static int pending_live(const pending_fn_t *p) {
-  return p && L && p->generation == spider_lua_generation() &&
-         p->epoch == spider_lua_owner_epoch(p->owner);
-}
-
-static int pending_push(pending_fn_t *p) {
-  if (!pending_live(p)) {
-    return 0;
+static spider_fn_t *callback_or_wait(lua_State *s, int idx, const char *what) {
+  if (lua_type(s, idx) == LUA_TFUNCTION) {
+    return spider_fn_new(s, idx);
   }
-  lua_rawgeti(L, LUA_REGISTRYINDEX, p->ref);
-  return 1;
+  spider_fn_t *task = spider_fn_wait(s);
+  if (!task) {
+    luaL_error(s, "%s needs a callback function, or call it inside spider.async to wait for "
+                  "the result",
+               what);
+  }
+  return task;
 }
 
-static int pending_owned(const pending_fn_t *p, const char *owner) {
-  return p && spider_same_owner(p->owner, owner);
-}
-
-static void pending_free(pending_fn_t *p) {
-  if (!p) {
-    return;
-  }
-  if (L && p->generation == spider_lua_generation()) {
-    spider_lua_unref(p->ref);
-  }
-  g_free(p->owner);
-  g_free(p);
-}
-
-static const char *scalar_string(lua_State *s, int idx, char *buf, size_t len) {
-  switch (lua_type(s, idx)) {
-  case LUA_TBOOLEAN:
-    return lua_toboolean(s, idx) ? "true" : "false";
-  case LUA_TNUMBER:
-    if (lua_isinteger(s, idx)) {
-      snprintf(buf, len, "%lld", (long long)lua_tointeger(s, idx));
-    } else {
-      g_ascii_formatd(buf, (gint)len, "%g", lua_tonumber(s, idx));
-    }
-    return buf;
-  case LUA_TSTRING:
-    return lua_tostring(s, idx);
-  default:
-    return NULL;
-  }
+static int opts_index(lua_State *s, int idx) {
+  return lua_type(s, idx) == LUA_TFUNCTION ? idx + 1 : idx;
 }
 
 static void spawn_done(int code, const char *out, const char *err, void *data) {
-  pending_fn_t *p = data;
-  if (pending_push(p)) {
+  spider_fn_t *p = data;
+  if (spider_fn_begin(p)) {
     lua_pushinteger(L, code);
     lua_pushstring(L, out ? out : "");
     lua_pushstring(L, err ? err : "");
-    spider_lua_pcall(3, 0, "spawn callback");
+    spider_fn_call(p, 3, 0, "spawn callback");
   }
-  pending_free(p);
+  spider_fn_free(p);
 }
 
 static void ignore_done(int code, const char *out, const char *err, void *data) {
@@ -105,7 +60,7 @@ static int l_spawn(lua_State *s) {
     for (lua_Integer i = 1; i <= n; i++) {
       lua_rawgeti(s, 1, i);
       char buf[64];
-      const char *v = scalar_string(s, -1, buf, sizeof(buf));
+      const char *v = spider_lua_scalar(s, -1, buf, sizeof(buf));
       if (!v) {
         g_strfreev(argv);
         return luaL_error(s, "spawn: argv[%d] is not a string", (int)i);
@@ -140,7 +95,7 @@ static int l_spawn(lua_State *s) {
       lua_pushnil(s);
       while (lua_next(s, -2)) {
         char buf[64];
-        const char *v = scalar_string(s, -1, buf, sizeof(buf));
+        const char *v = spider_lua_scalar(s, -1, buf, sizeof(buf));
         if (lua_type(s, -2) == LUA_TSTRING && v) {
           g_ptr_array_add(pairs, g_strdup_printf("%s=%s", lua_tostring(s, -2), v));
         }
@@ -160,17 +115,25 @@ static int l_spawn(lua_State *s) {
   if (opts.userscript && !opts.tab) {
     opts.tab = spider_tab_active();
   }
-  pending_fn_t *p = NULL;
+  spider_fn_t *p = NULL;
   if (lua_type(s, 2) == LUA_TTABLE) {
     lua_getfield(s, 2, "on_exit");
     if (lua_type(s, -1) == LUA_TFUNCTION) {
-      p = pending_new(s, -1);
+      p = spider_fn_new(s, -1);
     }
     lua_pop(s, 1);
+  }
+  int waiting = 0;
+  if (!p) {
+    p = spider_fn_wait(s);
+    waiting = p != NULL;
   }
   int id = spider_spawn_argv(argv, &opts, p ? spawn_done : ignore_done, p);
   g_strfreev(argv);
   g_strfreev(env);
+  if (waiting) {
+    return lua_yield(s, 0);
+  }
   lua_pushinteger(s, id);
   return 1;
 }
@@ -185,7 +148,7 @@ static int l_kill(lua_State *s) {
 typedef struct {
   int id;
   int tab_id;
-  pending_fn_t *fn;
+  spider_fn_t *fn;
   guint timeout;
 } eval_t;
 
@@ -197,7 +160,7 @@ static void eval_finish(eval_t *e, int ok, const char *json, const char *error) 
   if (e->timeout) {
     g_source_remove(e->timeout);
   }
-  if (pending_push(e->fn)) {
+  if (spider_fn_begin(e->fn)) {
     int nargs = 1;
     if (ok) {
       char err[128];
@@ -211,9 +174,9 @@ static void eval_finish(eval_t *e, int ok, const char *json, const char *error) 
       lua_pushstring(L, error ? error : "error");
       nargs = 2;
     }
-    spider_lua_pcall(nargs, 0, "eval callback");
+    spider_fn_call(e->fn, nargs, 0, "eval callback");
   }
-  pending_free(e->fn);
+  spider_fn_free(e->fn);
   g_free(e);
 }
 
@@ -227,16 +190,26 @@ static gboolean eval_timeout(gpointer data) {
 static int tab_eval(lua_State *s) {
   spider_client_t *c = spider_lua_check_tab(s, 1);
   const char *code = luaL_checkstring(s, 2);
-  luaL_checktype(s, 3, LUA_TFUNCTION);
+  int opts = opts_index(s, 3);
+  int waiting = lua_type(s, 3) != LUA_TFUNCTION;
+  if (waiting && !spider_fn_wait_possible(s)) {
+    return luaL_error(s, "tab:eval needs a callback function, or call it inside spider.async "
+                         "to wait for the result");
+  }
   lua_Integer ms = 10000;
-  if (lua_type(s, 4) == LUA_TTABLE) {
-    lua_getfield(s, 4, "timeout");
+  if (lua_type(s, opts) == LUA_TTABLE) {
+    lua_getfield(s, opts, "timeout");
     if (lua_isinteger(s, -1)) {
       ms = lua_tointeger(s, -1);
     }
     lua_pop(s, 1);
   }
   if (!c->browser) {
+    if (waiting) {
+      lua_pushnil(s);
+      lua_pushstring(s, "tab has no page yet");
+      return 2;
+    }
     lua_pushvalue(s, 3);
     lua_pushnil(s);
     lua_pushstring(s, "tab has no page yet");
@@ -246,7 +219,7 @@ static int tab_eval(lua_State *s) {
   eval_t *e = g_new0(eval_t, 1);
   e->id = ++g_eval_serial;
   e->tab_id = c->id;
-  e->fn = pending_new(s, 3);
+  e->fn = callback_or_wait(s, 3, "tab:eval");
   if (!g_evals) {
     g_evals = g_hash_table_new(g_direct_hash, g_direct_equal);
   }
@@ -264,7 +237,7 @@ static int tab_eval(lua_State *s) {
   spider_exec_js(c->browser, js);
   g_free(js);
   g_free(literal);
-  return 0;
+  return waiting ? lua_yield(s, 0) : 0;
 }
 
 int spider_lua_eval_message(spider_client_t *client, const char *message) {
@@ -374,7 +347,7 @@ static int l_setting(lua_State *s) {
   int per_host = spider_lua_opt_bool(s, 2, "per_host");
   char defbuf[64];
   lua_getfield(s, 2, "default");
-  const char *def = scalar_string(s, -1, defbuf, sizeof(defbuf));
+  const char *def = spider_lua_scalar(s, -1, defbuf, sizeof(defbuf));
   char *def_copy = def ? g_strdup(def) : NULL;
   lua_pop(s, 1);
   GString *choices = NULL;
@@ -385,7 +358,7 @@ static int l_setting(lua_State *s) {
     for (lua_Integer i = 1; i <= n; i++) {
       lua_rawgeti(s, -1, i);
       char buf[64];
-      const char *v = scalar_string(s, -1, buf, sizeof(buf));
+      const char *v = spider_lua_scalar(s, -1, buf, sizeof(buf));
       if (v) {
         g_string_append_printf(choices, "%s%s", choices->len ? "|" : "", v);
       }
@@ -422,7 +395,7 @@ typedef enum { LP_NONE, LP_PICK, LP_PROMPT, LP_CONFIRM } lua_prompt_kind_t;
 
 static struct {
   lua_prompt_kind_t kind;
-  pending_fn_t *fn;
+  spider_fn_t *fn;
   int items_ref;
   GPtrArray *labels;
 } g_prompt;
@@ -436,14 +409,14 @@ static void prompt_clear(void) {
     g_ptr_array_free(g_prompt.labels, TRUE);
     g_prompt.labels = NULL;
   }
-  pending_free(g_prompt.fn);
+  spider_fn_free(g_prompt.fn);
   g_prompt.fn = NULL;
   g_prompt.kind = LP_NONE;
 }
 
 static void prompt_deliver(const char *text, int pick_index, int yes) {
   lua_prompt_kind_t kind = g_prompt.kind;
-  pending_fn_t *fn = g_prompt.fn;
+  spider_fn_t *fn = g_prompt.fn;
   int items = g_prompt.items_ref;
   g_prompt.fn = NULL;
   g_prompt.items_ref = 0;
@@ -452,7 +425,7 @@ static void prompt_deliver(const char *text, int pick_index, int yes) {
     g_ptr_array_free(g_prompt.labels, TRUE);
     g_prompt.labels = NULL;
   }
-  if (fn && pending_push(fn)) {
+  if (fn && spider_fn_begin(fn)) {
     int nargs = 1;
     if (kind == LP_CONFIRM) {
       lua_pushboolean(L, yes);
@@ -479,12 +452,12 @@ static void prompt_deliver(const char *text, int pick_index, int yes) {
     } else {
       lua_pushnil(L);
     }
-    spider_lua_pcall(nargs, 0, kind == LP_PICK ? "pick callback" : "prompt callback");
+    spider_fn_call(fn, nargs, 0, kind == LP_PICK ? "pick callback" : "prompt callback");
   }
   if (items && L) {
     spider_lua_unref(items);
   }
-  pending_free(fn);
+  spider_fn_free(fn);
 }
 
 static void prompt_cancel_open(void) {
@@ -495,7 +468,9 @@ static void prompt_cancel_open(void) {
 
 static int l_pick(lua_State *s) {
   luaL_checktype(s, 1, LUA_TTABLE);
-  luaL_checktype(s, 2, LUA_TFUNCTION);
+  int waiting = lua_type(s, 2) != LUA_TFUNCTION;
+  spider_fn_t *fn = callback_or_wait(s, 2, "spider.pick");
+  int opts = opts_index(s, 2);
   prompt_cancel_open();
   GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
   lua_Integer n = (lua_Integer)luaL_len(s, 1);
@@ -505,55 +480,58 @@ static int l_pick(lua_State *s) {
     char buf[64];
     if (lua_type(s, -1) == LUA_TTABLE) {
       lua_getfield(s, -1, "label");
-      label = scalar_string(s, -1, buf, sizeof(buf));
+      label = spider_lua_scalar(s, -1, buf, sizeof(buf));
       if (!label) {
         lua_pop(s, 1);
         lua_getfield(s, -1, "value");
-        label = scalar_string(s, -1, buf, sizeof(buf));
+        label = spider_lua_scalar(s, -1, buf, sizeof(buf));
       }
       g_ptr_array_add(labels, g_strdup(label ? label : "?"));
       lua_pop(s, 2);
     } else {
-      label = scalar_string(s, -1, buf, sizeof(buf));
+      label = spider_lua_scalar(s, -1, buf, sizeof(buf));
       g_ptr_array_add(labels, g_strdup(label ? label : "?"));
       lua_pop(s, 1);
     }
   }
   g_prompt.kind = LP_PICK;
   g_prompt.labels = labels;
-  g_prompt.fn = pending_new(s, 2);
+  g_prompt.fn = fn;
   lua_pushvalue(s, 1);
   g_prompt.items_ref = luaL_ref(s, LUA_REGISTRYINDEX);
-  const char *title = spider_lua_opt_string(s, 3, "title");
+  const char *title = spider_lua_opt_string(s, opts, "title");
   spider_ui_show_prompt_labeled(SPIDER_PROMPT_PICK, title ? title : "pick");
   spider_prompt_changed();
-  return 0;
+  return waiting ? lua_yield(s, 0) : 0;
 }
 
 static int l_prompt(lua_State *s) {
   const char *text = luaL_checkstring(s, 1);
-  luaL_checktype(s, 2, LUA_TFUNCTION);
+  int waiting = lua_type(s, 2) != LUA_TFUNCTION;
+  spider_fn_t *fn = callback_or_wait(s, 2, "spider.prompt");
+  int opts = opts_index(s, 2);
   prompt_cancel_open();
   g_prompt.kind = LP_PROMPT;
-  g_prompt.fn = pending_new(s, 2);
+  g_prompt.fn = fn;
   spider_ui_show_prompt_labeled(SPIDER_PROMPT_LUA, text);
-  const char *def = spider_lua_opt_string(s, 3, "default");
+  const char *def = spider_lua_opt_string(s, opts, "default");
   if (def) {
     spider_ui_set_entry(def);
   }
-  return 0;
+  return waiting ? lua_yield(s, 0) : 0;
 }
 
 static int l_confirm(lua_State *s) {
   const char *text = luaL_checkstring(s, 1);
-  luaL_checktype(s, 2, LUA_TFUNCTION);
+  int waiting = lua_type(s, 2) != LUA_TFUNCTION;
+  spider_fn_t *fn = callback_or_wait(s, 2, "spider.confirm");
   prompt_cancel_open();
   g_prompt.kind = LP_CONFIRM;
-  g_prompt.fn = pending_new(s, 2);
+  g_prompt.fn = fn;
   char *shown = g_strdup_printf("%s y/n", text);
   spider_ui_confirm("lua", shown);
   g_free(shown);
-  return 0;
+  return waiting ? lua_yield(s, 0) : 0;
 }
 
 int spider_lua_pick_count(void) {
@@ -583,48 +561,39 @@ void spider_lua_confirm_finish(int yes) {
   }
 }
 
-#define COMPLETIONS_KEY "spider.completions"
+static GHashTable *g_completions = NULL;
 
 static int l_completion(lua_State *s) {
   const char *command = luaL_checkstring(s, 1);
-  lua_getfield(s, LUA_REGISTRYINDEX, COMPLETIONS_KEY);
-  if (lua_isnoneornil(s, 2)) {
-    lua_pushnil(s);
-  } else {
-    spider_lua_unref(spider_lua_ref_fn(s, 2));
-    lua_pushvalue(s, 2);
+  if (!g_completions) {
+    g_completions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                          (GDestroyNotify)spider_fn_free);
   }
-  lua_setfield(s, -2, command);
-  lua_pop(s, 1);
+  if (lua_isnoneornil(s, 2)) {
+    g_hash_table_remove(g_completions, command);
+  } else {
+    g_hash_table_replace(g_completions, g_strdup(command), spider_fn_new(s, 2));
+  }
   return 0;
 }
 
 int spider_lua_has_completion(const char *command) {
-  if (!L || !command) {
-    return 0;
-  }
-  int top = lua_gettop(L);
-  int has = 0;
-  if (lua_getfield(L, LUA_REGISTRYINDEX, COMPLETIONS_KEY) == LUA_TTABLE) {
-    has = lua_getfield(L, -1, command) == LUA_TFUNCTION;
-  }
-  lua_settop(L, top);
-  return has;
+  return command && g_completions && g_hash_table_contains(g_completions, command);
 }
 
 void spider_lua_complete(const char *command, const char *text, spider_match_add_fn add,
                          void *data) {
-  if (!L || spider_lua_depth() > 0) {
+  if (!L || spider_lua_depth() > 0 || !g_completions) {
     return;
   }
+  spider_fn_t *fn = g_hash_table_lookup(g_completions, command);
   int top = lua_gettop(L);
-  lua_getfield(L, LUA_REGISTRYINDEX, COMPLETIONS_KEY);
-  if (lua_getfield(L, -1, command) != LUA_TFUNCTION) {
+  if (!fn || !spider_fn_begin(fn)) {
     lua_settop(L, top);
     return;
   }
   lua_pushstring(L, text ? text : "");
-  if (spider_lua_pcall(1, 1, "completion") && lua_type(L, -1) == LUA_TTABLE) {
+  if (spider_fn_call(fn, 1, 1, "completion") && lua_type(L, -1) == LUA_TTABLE) {
     lua_Integer n = (lua_Integer)luaL_len(L, -1);
     for (lua_Integer i = 1; i <= n; i++) {
       lua_rawgeti(L, -1, i);
@@ -633,14 +602,14 @@ void spider_lua_complete(const char *command, const char *text, spider_match_add
       if (lua_type(L, -1) == LUA_TTABLE) {
         lua_getfield(L, -1, "value");
         lua_getfield(L, -2, "label");
-        const char *value = scalar_string(L, -2, vbuf, sizeof(vbuf));
-        const char *label = scalar_string(L, -1, lbuf, sizeof(lbuf));
+        const char *value = spider_lua_scalar(L, -2, vbuf, sizeof(vbuf));
+        const char *label = spider_lua_scalar(L, -1, lbuf, sizeof(lbuf));
         if (value) {
           add(value, label ? label : value, data);
         }
         lua_pop(L, 2);
       } else {
-        const char *value = scalar_string(L, -1, vbuf, sizeof(vbuf));
+        const char *value = spider_lua_scalar(L, -1, vbuf, sizeof(vbuf));
         if (value) {
           add(value, value, data);
         }
@@ -880,7 +849,7 @@ static int l_prompt_set(lua_State *s) {
 
 typedef struct {
   char *name;
-  pending_fn_t *fn;
+  spider_fn_t *fn;
   char **events;
   guint timer;
   char *text;
@@ -899,7 +868,7 @@ static void segment_free(gpointer data) {
   if (seg->timer) {
     g_source_remove(seg->timer);
   }
-  pending_free(seg->fn);
+  spider_fn_free(seg->fn);
   g_strfreev(seg->events);
   g_free(seg->name);
   g_free(seg->text);
@@ -960,10 +929,10 @@ int spider_lua_segment(const char *name, spider_client_t *tab, char **text, uint
   if (!seg) {
     return 0;
   }
-  if (seg->dirty && L && spider_lua_depth() == 0 && pending_push(seg->fn)) {
+  if (seg->dirty && L && spider_lua_depth() == 0 && spider_fn_begin(seg->fn)) {
     seg->dirty = 0;
     spider_lua_push_tab(L, tab);
-    if (spider_lua_pcall(1, 1, "segment")) {
+    if (spider_fn_call(seg->fn, 1, 1, "segment")) {
       g_free(seg->text);
       seg->text = NULL;
       seg->has_fg = seg->has_bg = 0;
@@ -1004,7 +973,7 @@ static int l_segment(lua_State *s) {
   luaL_checktype(s, 2, LUA_TFUNCTION);
   lua_segment_t *seg = g_new0(lua_segment_t, 1);
   seg->name = g_strdup(name);
-  seg->fn = pending_new(s, 2);
+  seg->fn = spider_fn_new(s, 2);
   seg->dirty = 1;
   GPtrArray *events = g_ptr_array_new();
   if (lua_type(s, 3) == LUA_TTABLE && lua_getfield(s, 3, "events") == LUA_TTABLE) {
@@ -1044,10 +1013,10 @@ static int l_segment(lua_State *s) {
 static struct {
   int id;
   int open;
-  pending_fn_t *on_select;
-  pending_fn_t *on_key;
-  pending_fn_t *on_close;
-  int lines_ref;
+  spider_fn_t *on_select;
+  spider_fn_t *on_key;
+  spider_fn_t *on_close;
+  spider_fn_t *lines_fn;
   GPtrArray *lines;
   int selected;
   char *owner;
@@ -1072,9 +1041,8 @@ static void panel_render(void) {
 static void panel_load_lines(lua_State *s, int idx) {
   GPtrArray *lines = g_ptr_array_new_with_free_func(g_free);
   int top = lua_gettop(s);
-  if (idx == 0 && g_panel.lines_ref) {
-    lua_rawgeti(s, LUA_REGISTRYINDEX, g_panel.lines_ref);
-    if (spider_lua_pcall(0, 1, "panel lines")) {
+  if (idx == 0 && g_panel.lines_fn && spider_fn_begin(g_panel.lines_fn)) {
+    if (spider_fn_call(g_panel.lines_fn, 0, 1, "panel lines")) {
       idx = lua_gettop(s);
     }
   }
@@ -1098,12 +1066,10 @@ static void panel_load_lines(lua_State *s, int idx) {
 }
 
 static void panel_free_state(void) {
-  pending_free(g_panel.on_select);
-  pending_free(g_panel.on_key);
-  pending_free(g_panel.on_close);
-  if (g_panel.lines_ref && L) {
-    spider_lua_unref(g_panel.lines_ref);
-  }
+  spider_fn_free(g_panel.on_select);
+  spider_fn_free(g_panel.on_key);
+  spider_fn_free(g_panel.on_close);
+  spider_fn_free(g_panel.lines_fn);
   if (g_panel.lines) {
     g_ptr_array_free(g_panel.lines, TRUE);
   }
@@ -1118,20 +1084,20 @@ void spider_lua_panel_closed(void) {
     return;
   }
   g_panel.open = 0;
-  pending_fn_t *on_close = g_panel.on_close;
+  spider_fn_t *on_close = g_panel.on_close;
   g_panel.on_close = NULL;
-  if (on_close && pending_push(on_close)) {
-    spider_lua_pcall(0, 0, "panel on_close");
+  if (on_close && spider_fn_begin(on_close)) {
+    spider_fn_call(on_close, 0, 0, "panel on_close");
   }
-  pending_free(on_close);
+  spider_fn_free(on_close);
   panel_free_state();
 }
 
-static pending_fn_t *opt_fn(lua_State *s, int idx, const char *key) {
-  pending_fn_t *p = NULL;
+static spider_fn_t *opt_fn(lua_State *s, int idx, const char *key) {
+  spider_fn_t *p = NULL;
   lua_getfield(s, idx, key);
   if (lua_type(s, -1) == LUA_TFUNCTION) {
-    p = pending_new(s, -1);
+    p = spider_fn_new(s, -1);
   }
   lua_pop(s, 1);
   return p;
@@ -1189,7 +1155,7 @@ static int l_panel(lua_State *s) {
   g_panel.on_close = opt_fn(s, 1, "on_close");
   lua_getfield(s, 1, "lines");
   if (lua_type(s, -1) == LUA_TFUNCTION) {
-    g_panel.lines_ref = spider_lua_ref_fn(s, -1);
+    g_panel.lines_fn = spider_fn_new(s, -1);
     lua_pop(s, 1);
     panel_load_lines(s, 0);
   } else {
@@ -1238,17 +1204,17 @@ void spider_lua_panel_key(spider_client_t *client, const char *token) {
   }
   int id = g_panel.id;
   if (strcmp(token, "return") == 0) {
-    if (n && g_panel.on_select && pending_push(g_panel.on_select)) {
+    if (n && g_panel.on_select && spider_fn_begin(g_panel.on_select)) {
       lua_pushinteger(L, g_panel.selected + 1);
       lua_pushstring(L, g_ptr_array_index(g_panel.lines, (guint)g_panel.selected));
-      spider_lua_pcall(2, 0, "panel on_select");
+      spider_fn_call(g_panel.on_select, 2, 0, "panel on_select");
     }
     return;
   }
-  if (g_panel.on_key && pending_push(g_panel.on_key)) {
+  if (g_panel.on_key && spider_fn_begin(g_panel.on_key)) {
     lua_pushstring(L, token);
     lua_pushinteger(L, n ? g_panel.selected + 1 : 0);
-    if (spider_lua_pcall(2, 1, "panel on_key")) {
+    if (spider_fn_call(g_panel.on_key, 2, 1, "panel on_key")) {
       lua_pop(L, 1);
     }
   }
@@ -1256,8 +1222,8 @@ void spider_lua_panel_key(spider_client_t *client, const char *token) {
 }
 
 typedef struct {
-  pending_fn_t *on_enter;
-  pending_fn_t *on_leave;
+  spider_fn_t *on_enter;
+  spider_fn_t *on_leave;
   char *owner;
 } mode_hooks_t;
 
@@ -1265,8 +1231,8 @@ static GHashTable *g_mode_hooks = NULL;
 
 static void mode_hooks_free(gpointer data) {
   mode_hooks_t *h = data;
-  pending_free(h->on_enter);
-  pending_free(h->on_leave);
+  spider_fn_free(h->on_enter);
+  spider_fn_free(h->on_leave);
   g_free(h->owner);
   g_free(h);
 }
@@ -1318,12 +1284,12 @@ void spider_lua_mode_changed(const char *left, const char *entered) {
     return;
   }
   mode_hooks_t *h = left ? g_hash_table_lookup(g_mode_hooks, left) : NULL;
-  if (h && h->on_leave && pending_push(h->on_leave)) {
-    spider_lua_pcall(0, 0, "mode on_leave");
+  if (h && h->on_leave && spider_fn_begin(h->on_leave)) {
+    spider_fn_call(h->on_leave, 0, 0, "mode on_leave");
   }
   h = entered ? g_hash_table_lookup(g_mode_hooks, entered) : NULL;
-  if (h && h->on_enter && pending_push(h->on_enter)) {
-    spider_lua_pcall(0, 0, "mode on_enter");
+  if (h && h->on_enter && spider_fn_begin(h->on_enter)) {
+    spider_fn_call(h->on_enter, 0, 0, "mode on_enter");
   }
 }
 
@@ -1342,7 +1308,7 @@ static int l_rule(lua_State *s) {
           g_ptr_array_add(headers, g_strdup(lua_tostring(s, -2)));
         } else {
           char buf[64];
-          const char *v = scalar_string(s, -1, buf, sizeof(buf));
+          const char *v = spider_lua_scalar(s, -1, buf, sizeof(buf));
           g_ptr_array_add(headers, g_strdup_printf("%s=%s", lua_tostring(s, -2), v ? v : ""));
         }
       }
@@ -1398,77 +1364,62 @@ static int l_search_engine(lua_State *s) {
   return 0;
 }
 
-#define URL_SOURCES_KEY "spider.url_sources"
+typedef struct {
+  char *name;
+  int priority;
+  spider_fn_t *fn;
+} url_source_t;
+
+static GPtrArray *g_url_sources = NULL;
+
+static void url_source_free(gpointer data) {
+  url_source_t *u = data;
+  g_free(u->name);
+  spider_fn_free(u->fn);
+  g_free(u);
+}
 
 static int l_url_source(lua_State *s) {
   const char *name = luaL_checkstring(s, 1);
-  int remove = lua_isnoneornil(s, 2);
-  if (!remove) {
-    luaL_checktype(s, 2, LUA_TFUNCTION);
-    spider_lua_unref(spider_lua_ref_fn(s, 2));
+  if (!g_url_sources) {
+    g_url_sources = g_ptr_array_new_with_free_func(url_source_free);
   }
-  lua_Integer priority = 0;
-  if (lua_type(s, 3) == LUA_TTABLE) {
-    lua_getfield(s, 3, "priority");
-    priority = lua_isinteger(s, -1) ? lua_tointeger(s, -1) : 0;
-    lua_pop(s, 1);
-  }
-  lua_getfield(s, LUA_REGISTRYINDEX, URL_SOURCES_KEY);
-  int list = lua_gettop(s);
-  lua_Integer n = (lua_Integer)luaL_len(s, list);
-  lua_Integer slot = n + 1;
-  for (lua_Integer i = 1; i <= n; i++) {
-    lua_rawgeti(s, list, i);
-    lua_getfield(s, -1, "name");
-    int same = lua_type(s, -1) == LUA_TSTRING && strcmp(lua_tostring(s, -1), name) == 0;
-    lua_pop(s, 2);
-    if (same) {
-      slot = i;
+  for (guint i = 0; i < g_url_sources->len; i++) {
+    url_source_t *u = g_ptr_array_index(g_url_sources, i);
+    if (strcmp(u->name, name) == 0) {
+      g_ptr_array_remove_index(g_url_sources, i);
       break;
     }
   }
-  if (remove) {
-    if (slot <= n) {
-      for (lua_Integer i = slot; i < n; i++) {
-        lua_rawgeti(s, list, i + 1);
-        lua_rawseti(s, list, i);
-      }
-      lua_pushnil(s);
-      lua_rawseti(s, list, n);
-    }
+  if (lua_isnoneornil(s, 2)) {
     return 0;
   }
-  lua_createtable(s, 0, 3);
-  lua_pushstring(s, name);
-  lua_setfield(s, -2, "name");
-  lua_pushvalue(s, 2);
-  lua_setfield(s, -2, "fn");
-  lua_pushinteger(s, priority);
-  lua_setfield(s, -2, "priority");
-  lua_rawseti(s, list, slot);
+  url_source_t *u = g_new0(url_source_t, 1);
+  u->name = g_strdup(name);
+  u->fn = spider_fn_new(s, 2);
+  if (lua_type(s, 3) == LUA_TTABLE) {
+    lua_getfield(s, 3, "priority");
+    u->priority = lua_isinteger(s, -1) ? (int)lua_tointeger(s, -1) : 0;
+    lua_pop(s, 1);
+  }
+  g_ptr_array_add(g_url_sources, u);
   return 0;
 }
 
 void spider_lua_url_sources(const char *query, spider_url_add_fn add, void *data) {
-  if (!L || spider_lua_depth() > 0) {
+  if (!L || spider_lua_depth() > 0 || !g_url_sources) {
     return;
   }
   int top = lua_gettop(L);
-  lua_getfield(L, LUA_REGISTRYINDEX, URL_SOURCES_KEY);
-  int list = lua_gettop(L);
-  lua_Integer n = lua_type(L, list) == LUA_TTABLE ? (lua_Integer)luaL_len(L, list) : 0;
-  for (lua_Integer i = 1; i <= n; i++) {
-    lua_rawgeti(L, list, i);
-    int entry = lua_gettop(L);
-    lua_getfield(L, entry, "name");
-    char *name = g_strdup(lua_tostring(L, -1));
-    lua_pop(L, 1);
-    lua_getfield(L, entry, "priority");
-    int priority = (int)lua_tointeger(L, -1);
-    lua_pop(L, 1);
-    lua_getfield(L, entry, "fn");
+  for (guint i = 0; i < g_url_sources->len; i++) {
+    url_source_t *u = g_ptr_array_index(g_url_sources, i);
+    if (!spider_fn_begin(u->fn)) {
+      continue;
+    }
+    char *name = g_strdup(u->name);
+    int priority = u->priority;
     lua_pushstring(L, query ? query : "");
-    if (spider_lua_pcall(1, 1, "url_source") && lua_type(L, -1) == LUA_TTABLE) {
+    if (spider_fn_call(u->fn, 1, 1, "url_source") && lua_type(L, -1) == LUA_TTABLE) {
       int items = lua_gettop(L);
       lua_Integer m = (lua_Integer)luaL_len(L, items);
       for (lua_Integer k = 1; k <= m; k++) {
@@ -1486,7 +1437,10 @@ void spider_lua_url_sources(const char *query, spider_url_add_fn add, void *data
       }
     }
     g_free(name);
-    lua_settop(L, list);
+    lua_settop(L, top);
+    if (!g_url_sources || i >= g_url_sources->len) {
+      break;
+    }
   }
   lua_settop(L, top);
 }
@@ -1515,7 +1469,7 @@ enum {
 typedef struct {
   int id;
   char *label;
-  pending_fn_t *fn;
+  spider_fn_t *fn;
   int when;
 } lua_menu_item_t;
 
@@ -1525,7 +1479,7 @@ static int g_menu_serial = 0;
 static void lua_menu_item_free(gpointer data) {
   lua_menu_item_t *m = data;
   g_free(m->label);
-  pending_free(m->fn);
+  spider_fn_free(m->fn);
   g_free(m);
 }
 
@@ -1595,7 +1549,7 @@ static int l_menu_item(lua_State *s) {
   lua_menu_item_t *m = g_new0(lua_menu_item_t, 1);
   m->id = ++g_menu_serial;
   m->label = g_strdup(label);
-  m->fn = pending_new(s, 2);
+  m->fn = spider_fn_new(s, 2);
   m->when = when;
   g_ptr_array_add(g_menu_items, m);
   lua_pushinteger(s, m->id);
@@ -1639,7 +1593,7 @@ static void set_string_field(lua_State *s, const char *key, const char *value) {
 void spider_lua_menu_activate(int lua_id, spider_client_t *tab, const spider_menu_info_t *info) {
   for (guint i = 0; g_menu_items && i < g_menu_items->len; i++) {
     lua_menu_item_t *m = g_ptr_array_index(g_menu_items, i);
-    if (m->id != lua_id || !pending_push(m->fn)) {
+    if (m->id != lua_id || !spider_fn_begin(m->fn)) {
       continue;
     }
     spider_lua_push_tab(L, tab);
@@ -1654,15 +1608,8 @@ void spider_lua_menu_activate(int lua_id, spider_client_t *tab, const spider_men
                                                                      : NULL);
     lua_pushboolean(L, info->editable);
     lua_setfield(L, -2, "editable");
-    spider_lua_pcall(2, 0, "menu item");
+    spider_fn_call(m->fn, 2, 0, "menu item");
     return;
-  }
-}
-
-static void set_funcs(lua_State *s, int table, const luaL_Reg *funcs) {
-  for (; funcs->name; funcs++) {
-    lua_pushcfunction(s, funcs->func);
-    lua_setfield(s, table, funcs->name);
   }
 }
 
@@ -1686,17 +1633,16 @@ static const luaL_Reg k_tab_ext[] = {{"eval", tab_eval},     {"back", tab_back},
                                      {"zoom", tab_zoom},     {"pinned", tab_pinned},
                                      {"set_color", tab_set_color}, {NULL, NULL}};
 
-void spider_lua_ext_open(lua_State *s, int spider_table, int tab_methods) {
-  set_funcs(s, spider_table, k_ext);
-  luaL_newlib(s, k_json);
-  lua_setfield(s, spider_table, "json");
-  set_funcs(s, tab_methods, k_tab_ext);
-  lua_newtable(s);
-  lua_setfield(s, LUA_REGISTRYINDEX, COMPLETIONS_KEY);
+int spider_lua_ext_open(luakit_t *kit) {
+  if (luakit_register_namespace(kit, "spider", k_ext) != LUAKIT_OK ||
+      luakit_register_namespace(kit, "spider.json", k_json) != LUAKIT_OK ||
+      luakit_class_define(kit, "spider.tab", k_tab_ext, NULL, NULL) != LUAKIT_OK) {
+    return 0;
+  }
+  lua_State *s = luakit_state(kit);
   lua_newtable(s);
   lua_setfield(s, LUA_REGISTRYINDEX, STORAGE_KEY);
-  lua_newtable(s);
-  lua_setfield(s, LUA_REGISTRYINDEX, URL_SOURCES_KEY);
+  return 1;
 }
 
 void spider_lua_ext_shutdown(void) {
@@ -1722,6 +1668,12 @@ void spider_lua_ext_shutdown(void) {
   if (g_menu_items) {
     g_ptr_array_set_size(g_menu_items, 0);
   }
+  if (g_completions) {
+    g_hash_table_remove_all(g_completions);
+  }
+  if (g_url_sources) {
+    g_ptr_array_set_size(g_url_sources, 0);
+  }
   for (int i = 0; spider_lua_tabs_reset_colors(i); i++) {
   }
   spider_rules_clear_layer(SPIDER_LAYER_SESSION);
@@ -1733,56 +1685,12 @@ void spider_lua_ext_shutdown(void) {
       if (e->timeout) {
         g_source_remove(e->timeout);
       }
-      pending_free(e->fn);
+      spider_fn_free(e->fn);
       g_free(e);
     }
     g_list_free(values);
     g_hash_table_remove_all(g_evals);
   }
-}
-
-static void drop_owned_functions(const char *key, const char *field, const char *owner) {
-  int top = lua_gettop(L);
-  if (lua_getfield(L, LUA_REGISTRYINDEX, key) != LUA_TTABLE) {
-    lua_settop(L, top);
-    return;
-  }
-  int table = lua_gettop(L);
-  if (field) {
-    lua_Integer n = (lua_Integer)luaL_len(L, table);
-    lua_Integer out = 1;
-    for (lua_Integer i = 1; i <= n; i++) {
-      lua_rawgeti(L, table, i);
-      lua_getfield(L, -1, field);
-      int owned = spider_same_owner(spider_lua_fn_owner(L, -1), owner);
-      lua_pop(L, 1);
-      if (owned) {
-        lua_pop(L, 1);
-      } else {
-        lua_rawseti(L, table, out++);
-      }
-    }
-    for (lua_Integer i = out; i <= n; i++) {
-      lua_pushnil(L);
-      lua_rawseti(L, table, i);
-    }
-  } else {
-    GPtrArray *names = g_ptr_array_new_with_free_func(g_free);
-    lua_pushnil(L);
-    while (lua_next(L, table)) {
-      if (lua_type(L, -2) == LUA_TSTRING &&
-          spider_same_owner(spider_lua_fn_owner(L, -1), owner)) {
-        g_ptr_array_add(names, g_strdup(lua_tostring(L, -2)));
-      }
-      lua_pop(L, 1);
-    }
-    for (guint i = 0; i < names->len; i++) {
-      lua_pushnil(L);
-      lua_setfield(L, table, g_ptr_array_index(names, i));
-    }
-    g_ptr_array_free(names, TRUE);
-  }
-  lua_settop(L, top);
 }
 
 static void drop_owned_storage(const char *owner) {
@@ -1803,13 +1711,13 @@ void spider_lua_ext_drop_owner(const char *owner) {
     return;
   }
   drop_owned_storage(owner);
-  if (g_prompt.kind != LP_NONE && pending_owned(g_prompt.fn, owner)) {
+  if (g_prompt.kind != LP_NONE && spider_fn_owned(g_prompt.fn, owner)) {
     spider_ui_set_mode(SPIDER_MODE_NORMAL);
     prompt_clear();
   }
-  if (g_panel.open && (pending_owned(g_panel.on_select, owner) ||
-                       pending_owned(g_panel.on_key, owner) ||
-                       pending_owned(g_panel.on_close, owner) ||
+  if (g_panel.open && (spider_fn_owned(g_panel.on_select, owner) ||
+                       spider_fn_owned(g_panel.on_key, owner) ||
+                       spider_fn_owned(g_panel.on_close, owner) ||
                        spider_same_owner(g_panel.owner, owner))) {
     spider_ui_set_mode(SPIDER_MODE_NORMAL);
   }
@@ -1819,7 +1727,7 @@ void spider_lua_ext_drop_owner(const char *owner) {
     gpointer value;
     g_hash_table_iter_init(&iter, g_segments);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
-      if (pending_owned(((lua_segment_t *)value)->fn, owner)) {
+      if (spider_fn_owned(((lua_segment_t *)value)->fn, owner)) {
         g_hash_table_iter_remove(&iter);
       }
     }
@@ -1832,7 +1740,7 @@ void spider_lua_ext_drop_owner(const char *owner) {
     g_hash_table_iter_init(&iter, g_mode_hooks);
     while (g_hash_table_iter_next(&iter, &key, &value)) {
       mode_hooks_t *h = value;
-      if (pending_owned(h->on_enter, owner) || pending_owned(h->on_leave, owner) ||
+      if (spider_fn_owned(h->on_enter, owner) || spider_fn_owned(h->on_leave, owner) ||
           spider_same_owner(h->owner, owner)) {
         if (spider_ui()->mode == SPIDER_MODE_CUSTOM &&
             strcmp(spider_bind_mode_name(spider_ui()->custom_mode), key) == 0) {
@@ -1848,13 +1756,28 @@ void spider_lua_ext_drop_owner(const char *owner) {
     }
     for (guint i = g_menu_items->len; i > 0; i--) {
       lua_menu_item_t *m = g_ptr_array_index(g_menu_items, i - 1);
-      if (pending_owned(m->fn, owner)) {
+      if (spider_fn_owned(m->fn, owner)) {
         g_ptr_array_remove_index(g_menu_items, i - 1);
       }
     }
   }
-  drop_owned_functions(COMPLETIONS_KEY, NULL, owner);
-  drop_owned_functions(URL_SOURCES_KEY, "fn", owner);
+  if (g_completions) {
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    g_hash_table_iter_init(&iter, g_completions);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+      if (spider_fn_owned(value, owner)) {
+        g_hash_table_iter_remove(&iter);
+      }
+    }
+  }
+  for (guint i = g_url_sources ? g_url_sources->len : 0; i > 0; i--) {
+    url_source_t *u = g_ptr_array_index(g_url_sources, i - 1);
+    if (spider_fn_owned(u->fn, owner)) {
+      g_ptr_array_remove_index(g_url_sources, i - 1);
+    }
+  }
 }
 
 int spider_lua_tabs_reset_colors(int index) {

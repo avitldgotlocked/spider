@@ -145,10 +145,6 @@ void spider_hints_start_action(spider_client_t *client, const char *action) {
   run(client, 0, 0);
 }
 
-void spider_hints_start(spider_client_t *client) {
-  spider_hints_start_action(client, "hint");
-}
-
 void spider_hints_set_spawn(const char *command) {
   snprintf(g_spawn, sizeof(g_spawn), "%s", command ? command : "");
 }

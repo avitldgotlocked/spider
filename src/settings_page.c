@@ -34,20 +34,20 @@ static char *settings_lua_path(void) {
 }
 
 static void lua_quote(GString *out, const char *text) {
-  g_string_append_c(out, '"');
-  for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; p++) {
-    if (*p == '"' || *p == '\\') {
-      g_string_append_c(out, '\\');
-      g_string_append_c(out, (char)*p);
-    } else if (*p == '\n') {
-      g_string_append(out, "\\n");
-    } else if (*p < 32 || *p == 127) {
-      g_string_append_printf(out, "\\%03u", *p);
-    } else {
-      g_string_append_c(out, (char)*p);
+  luakit_t *kit = spider_lua_kit();
+  lua_State *s = kit ? luakit_state(kit) : NULL;
+  if (s) {
+    lua_pushstring(s, text ? text : "");
+    if (luakit_serialize(kit, -1) == LUAKIT_OK) {
+      g_string_append(out, lua_tostring(s, -1));
+      lua_pop(s, 2);
+      return;
     }
+    lua_pop(s, 1);
   }
-  g_string_append_c(out, '"');
+  char *escaped = g_strescape(text ? text : "", NULL);
+  g_string_append_printf(out, "\"%s\"", escaped);
+  g_free(escaped);
 }
 
 static char *set_line(const char *name, const char *value) {

@@ -21,7 +21,11 @@ for target in $targets; do
   esac
 done
 
-luakit_dir=$(ls -d third_party/luakit-* 2>/dev/null | head -n 1 || true)
+luakit_version=$(sed -n 's/^set(LUAKIT_RELEASE "\(.*\)")$/\1/p' cmake/LuaKit.cmake)
+luakit_dir=
+if [ -d "third_party/luakit-$luakit_version" ]; then
+  luakit_dir="third_party/luakit-$luakit_version"
+fi
 
 container() {
   engine="${SPIDER_CONTAINER:-$(command -v podman || command -v docker || true)}"

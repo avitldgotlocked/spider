@@ -30,19 +30,13 @@ spider stays out of your way: tabs, status bar, and the page. Inspired by dwb an
 
 ## Install
 
-spider runs on Linux and Windows. Download the package for your system from the [releases page](https://github.com/avitldgotlocked/spider/releases):
+spider runs on Linux and Windows. Download the package for your system from the [releases page](https://sourceror.xyz/avitld/spider/releases/latest):
 
-- **Debian and Ubuntu:** the `.deb`. 
-- **Fedora:** the `.rpm`. 
-- **Windows 10 and 11:** the setup `.exe`. 
-
-You can find these in the [releases section](https://sourceror.xyz/avitld/spider/releases/latest)
+- **Debian and Ubuntu:** the `.deb`.
+- **Fedora:** the `.rpm`.
+- **Windows 10 and 11:** the setup `.exe`.
 
 On Windows, your configuration, `init.lua`, plugins and themes live in `%LOCALAPPDATA%\spider\`.
-
-### Note for Windows users
-
-On Windows, rendering is done by the CPU as the feature of using the GPU is broken on Windows.
 
 ### Compiling from source
 
@@ -68,7 +62,7 @@ sudo apt install build-essential cmake pkg-config git libsdl2-dev libsdl2-ttf-de
 Then build and install:
 
 ```
-git clone https://github.com/avitldgotlocked/spider.git
+git clone https://sourceror.xyz/avitld/spider.git
 cd spider
 make
 sudo make install
@@ -90,6 +84,17 @@ Start `spider`, then:
 | <kbd>:</kbd> | Run a command |
 | `:settings` | Change settings, search engines, plugins and themes on one page |
 | <kbd>?</kbd> | Show every key |
+
+### Settings worth knowing
+
+Change these with <kbd>:</kbd>, on the `:settings` page, or in your `init.lua`. `:set` remembers them.
+
+| Command | |
+| --- | --- |
+| `:set gpu true` | Draw pages with your graphics card, which makes scrolling and video much smoother. Restart spider afterwards. If pages stay black, run `:set gpu false` and restart. |
+| `:set downloads.prompt true` | Ask where to save each download, instead of saving straight to your downloads folder. |
+| `:set search.url https://www.google.com/search?q=%s` | Search with something other than DuckDuckGo. `%s` is where your search goes. |
+| `:set session.restore false` | Don't offer to reopen your last tabs when spider starts. |
 
 The [guide to using spider](https://spider.avitld.xyz/usage/) covers the rest, and [Configuring](https://spider.avitld.xyz/configuring/) and [Extending](https://spider.avitld.xyz/extending/) show how to make it your own.
 

@@ -989,6 +989,11 @@ static void cmd_plugin_action(spider_client_t *c, const char *arg, int count, vo
   g_free(id);
 }
 
+static void cmd_plugin_install(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)count, (void)data;
+  spider_plugin_install(arg);
+}
+
 static void cmd_theme(spider_client_t *c, const char *arg, int count, void *data) {
   (void)c, (void)count, (void)data;
   char *name = g_strstrip(g_strdup(arg ? arg : ""));
@@ -1170,6 +1175,10 @@ static void register_builtins(void) {
       "everything it added.", 0, (void *)"unload");
   add("plugin-reload", cmd_plugin_action, "plugin-reload ID: unload, re-read and load a plugin.",
       0, (void *)"reload");
+  add("plugin-install", cmd_plugin_install,
+      "plugin-install PATH: check a plugin file or folder, then copy it into the plugins "
+      "folder and load it.",
+      0, NULL);
   add("theme", cmd_theme, "theme [NAME|none]: list themes or switch theme (saved).", 0, NULL);
   add("debug-perf", cmd_debug_perf,
       "Log drawing, page frame and input timings to :messages every 2 s (toggle).", 0, NULL);

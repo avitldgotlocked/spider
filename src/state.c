@@ -54,13 +54,6 @@ const char *spider_startup_url(void) {
   return g_startup_url;
 }
 
-int spider_session_exists(void) {
-  char *path = data_file("session");
-  int exists = g_file_test(path, G_FILE_TEST_EXISTS);
-  g_free(path);
-  return exists;
-}
-
 const char *spider_prompt_match(int index) {
   if (index >= 0 && index < g_match_count) {
     return g_matches[index];
@@ -117,8 +110,10 @@ int spider_is_home_url(const char *url) {
 }
 
 static int usable_url(const char *url) {
-  return url && url[0] && strcmp(url, "about:blank") != 0;
+  return url && url[0] && strcmp(url, "about:blank") != 0 && !spider_is_home_url(url);
 }
+
+static char *g_previous_session = NULL;
 
 void spider_session_freeze(void) {
   g_session_frozen = 1;
@@ -155,29 +150,24 @@ void spider_session_save(void) {
   g_free(path);
 }
 
-int spider_session_restore(int manual) {
-  if (!manual && !spider_config_restore()) {
-    return 0;
-  }
+static char *read_session(void) {
   char *path = data_file("session");
   char *text = NULL;
   if (!g_file_get_contents(path, &text, NULL, NULL)) {
-    g_free(path);
-    return 0;
+    text = NULL;
   }
   g_free(path);
-  char *cursor = text;
-  char *first = cursor;
-  char *next = strchr(cursor, '\n');
-  int active = 0;
-  if (next) {
-    *next = '\0';
-    cursor = next + 1;
-    active = atoi(first);
-  } else {
-    g_free(text);
+  return text;
+}
+
+static int restore_text(char *text) {
+  char *next = strchr(text, '\n');
+  if (!next) {
     return 0;
   }
+  *next = '\0';
+  int active = atoi(text);
+  char *cursor = next + 1;
   int created = 0;
   int first_tab = spider_tab_count();
   while (cursor && *cursor) {
@@ -203,7 +193,6 @@ int spider_session_restore(int manual) {
     }
     created++;
   }
-  g_free(text);
   if (created == 0) {
     return 0;
   }
@@ -212,6 +201,56 @@ int spider_session_restore(int manual) {
   }
   spider_tab_select(first_tab + active);
   return 1;
+}
+
+static int session_has_pages(const char *text) {
+  const char *line = text ? strchr(text, '\n') : NULL;
+  while (line && *line) {
+    line++;
+    const char *end = strchr(line, '\n');
+    char *url = end ? g_strndup(line, (gsize)(end - line)) : g_strdup(line);
+    const char *bare = g_str_has_prefix(url, "pinned\t") ? url + strlen("pinned\t") : url;
+    int usable = usable_url(bare);
+    g_free(url);
+    if (usable) {
+      return 1;
+    }
+    line = end;
+  }
+  return 0;
+}
+
+int spider_session_restore(int manual) {
+  if (!manual && !spider_config_restore()) {
+    return 0;
+  }
+  char *text = read_session();
+  int restored = text && restore_text(text);
+  g_free(text);
+  return restored;
+}
+
+int spider_session_keep_previous(void) {
+  g_free(g_previous_session);
+  g_previous_session = read_session();
+  if (!session_has_pages(g_previous_session)) {
+    g_free(g_previous_session);
+    g_previous_session = NULL;
+  }
+  return g_previous_session != NULL;
+}
+
+int spider_session_restore_previous(void) {
+  char *text = g_previous_session;
+  g_previous_session = NULL;
+  int restored = text && restore_text(text);
+  g_free(text);
+  return restored;
+}
+
+void spider_session_drop_previous(void) {
+  g_free(g_previous_session);
+  g_previous_session = NULL;
 }
 
 void spider_history_add(const char *url, const char *title) {

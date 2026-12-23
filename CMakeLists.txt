@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spider VERSION 1.0.1 LANGUAGES C)
+project(spider VERSION 1.0.2 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -124,7 +124,7 @@ target_link_libraries(spider PRIVATE
 )
 
 if(WIN32)
-  target_link_libraries(spider PRIVATE shell32 ole32 advapi32 user32 winmm)
+  target_link_libraries(spider PRIVATE shell32 ole32 advapi32 user32 winmm dwmapi dxguid)
 else()
   # EGL/GLES headers only; the libraries are resolved at runtime (gpu.c).
   target_include_directories(spider SYSTEM PRIVATE ${EGL_INCLUDE_DIRS} ${GLES_INCLUDE_DIRS})

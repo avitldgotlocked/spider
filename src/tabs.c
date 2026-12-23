@@ -11,9 +11,6 @@ static spider_client_t **g_tabs = NULL;
 static int g_count = 0;
 static int g_active = -1;
 
-void spider_tabs_restyle(void) {
-}
-
 int spider_tab_count(void) {
   return g_count;
 }
@@ -553,11 +550,11 @@ void spider_try_boot(void) {
     spider_tab_create_private(spider_config_home());
     return;
   }
-  if (spider_config_restore() && spider_session_exists()) {
-    spider_ui_confirm("session", "restore previous session? y/n");
-    return;
-  }
+  int ask = spider_config_restore() && spider_session_keep_previous();
   spider_tab_create(spider_config_home());
+  if (ask) {
+    spider_ui_confirm("session", "restore previous session? y/n");
+  }
 }
 
 void spider_ui_focus_browser(spider_client_t *client) {

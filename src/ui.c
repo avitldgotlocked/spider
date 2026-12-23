@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <timeapi.h>
+#include <dwmapi.h>
 #endif
 
 #include <stdio.h>
@@ -952,9 +953,6 @@ void spider_ui_refresh(void) {
   update_clock_timer();
 }
 
-void spider_ui_flush(void) {
-}
-
 const char *spider_mode_name(spider_mode_t mode) {
   switch (mode) {
   case SPIDER_MODE_NORMAL:
@@ -989,7 +987,29 @@ const char *spider_mode_name(spider_mode_t mode) {
   return "normal";
 }
 
+static void apply_title_bar_theme(void) {
+#ifdef _WIN32
+  HWND window = (HWND)spider_ui_native_window();
+  if (!window) {
+    return;
+  }
+  uint32_t c = spider_setting_color("colors.tabs.bg");
+  double luminance = (0.2126 * ((c >> 24) & 0xff) + 0.7152 * ((c >> 16) & 0xff) +
+                      0.0722 * ((c >> 8) & 0xff)) /
+                     255.0;
+  BOOL dark = luminance < 0.5;
+  if (FAILED(DwmSetWindowAttribute(window, 20, &dark, sizeof(dark)))) {
+    DwmSetWindowAttribute(window, 19, &dark, sizeof(dark));
+  }
+  SetWindowPos(window, NULL, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+#endif
+}
+
 void spider_ui_theme_changed(const char *name) {
+  if (name && strcmp(name, "colors.tabs.bg") == 0) {
+    apply_title_bar_theme();
+  }
   if (name && g_str_has_prefix(name, "fonts.") && g_ui.renderer) {
     font_cache_clear();
     g_font = open_font();
@@ -2492,6 +2512,16 @@ void spider_ui_create(void) {
   if (!g_ui.renderer) {
     g_ui.renderer = SDL_CreateRenderer(g_ui.window, -1, 0);
   }
+  const char *forced = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+  if (!g_ui.renderer && forced && forced[0]) {
+    spider_message(SPIDER_MSG_WARNING, "SDL's %s renderer is not available (%s); using the default",
+                   forced, SDL_GetError());
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
+    g_ui.renderer = SDL_CreateRenderer(g_ui.window, -1, SDL_RENDERER_ACCELERATED);
+    if (!g_ui.renderer) {
+      g_ui.renderer = SDL_CreateRenderer(g_ui.window, -1, 0);
+    }
+  }
   if (!g_ui.renderer) {
     fprintf(stderr, "spider: SDL_CreateRenderer: %s\n", SDL_GetError());
     return;
@@ -2512,6 +2542,7 @@ void spider_ui_create(void) {
     SDL_SetWindowIcon(g_ui.window, icon);
     SDL_FreeSurface(icon);
   }
+  apply_title_bar_theme();
   SDL_GetWindowSize(g_ui.window, &g_ui.width, &g_ui.height);
   g_ui.mode = SPIDER_MODE_NORMAL;
   spider_ui_refresh();

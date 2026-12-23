@@ -310,12 +310,6 @@ void spider_zoom_factor(spider_client_t *client, double factor) {
   host_done(host);
 }
 
-void spider_copy_url(spider_client_t *client) {
-  const char *url = client && client->url ? client->url : "";
-  SDL_SetClipboardText(url);
-  spider_ui_flash("copied");
-}
-
 void spider_find(spider_client_t *client, const char *text, int find_next) {
   spider_ui_t *ui = spider_ui();
   if (!find_next) {
@@ -620,14 +614,6 @@ void spider_bookmark_add(spider_client_t *client) {
   g_free(title);
   write_bookmarks();
   spider_ui_flash("bookmarked");
-}
-
-void spider_show_bookmarks(void) {
-  load_bookmarks();
-  if (g_bookmark_index >= g_bookmark_count) {
-    g_bookmark_index = 0;
-  }
-  show_bookmark_panel();
 }
 
 static void render_downloads(void) {
@@ -1505,13 +1491,21 @@ void spider_confirm_result(int yes) {
     spider_lua_confirm_finish(yes);
     return;
   }
+  if (strcmp(kind, "plugin-install") == 0) {
+    spider_plugin_install_finish(yes);
+    return;
+  }
   if (strcmp(kind, "session") == 0) {
-    if (yes) {
-      if (!spider_session_restore(1)) {
-        spider_tab_create(spider_config_home());
-      }
-    } else if (spider_tab_count() == 0) {
-      spider_tab_create(spider_config_home());
+    if (!yes) {
+      spider_session_drop_previous();
+      return;
+    }
+    spider_client_t *start = spider_tab_count() == 1 ? spider_tab_at(0) : NULL;
+    if (start && !spider_is_home_url(start->url)) {
+      start = NULL;
+    }
+    if (spider_session_restore_previous() && start) {
+      spider_tab_close(start);
     }
     return;
   }

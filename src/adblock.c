@@ -1599,7 +1599,6 @@ void spider_adblock_start(void) {
   load_lists_setting();
   spider_adblock_allow_changed();
   atomic_store(&g_enabled, spider_config_adblock());
-  spider_adblock_self_test();
   compile_async(0);
   fetch_from(0);
 }

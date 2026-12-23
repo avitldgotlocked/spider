@@ -1271,7 +1271,9 @@ static void CEF_CALLBACK on_before_command_line(
     const cef_string_t *process_type,
     cef_command_line_t *command_line) {
   (void)self;
-  (void)process_type;
+  if (process_type && process_type->length > 0) {
+    return;
+  }
   if (!command_line || !command_line->append_switch_with_value) {
     return;
   }
@@ -1279,9 +1281,11 @@ static void CEF_CALLBACK on_before_command_line(
   cef_string_t occluded = spider_cef_string("disable-backgrounding-occluded-windows");
   command_line->append_switch(command_line, &occluded);
   cef_string_clear(&occluded);
-  cef_string_t compositing = spider_cef_string("disable-gpu-compositing");
-  command_line->append_switch(command_line, &compositing);
-  cef_string_clear(&compositing);
+  if (!spider_gpu_requested()) {
+    cef_string_t compositing = spider_cef_string("disable-gpu-compositing");
+    command_line->append_switch(command_line, &compositing);
+    cef_string_clear(&compositing);
+  }
   cef_string_t features = spider_cef_string("disable-features");
   cef_string_t blocked = spider_cef_string(
       "KeyboardLock,SystemKeyboardLock,KeyboardLockPrompt,FedCm,CalculateNativeWinOcclusion");

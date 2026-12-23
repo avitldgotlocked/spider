@@ -2,29 +2,137 @@
 
 #ifdef _WIN32
 
+#define COBJMACROS
+#include <windows.h>
+#include <d3d11_1.h>
+#include <stdio.h>
+
+typedef Uint32 (*sdl3_get_props_fn)(void *object);
+typedef void *(*sdl3_get_pointer_fn)(Uint32 props, const char *name, void *fallback);
+
+static int g_ready = 0;
+static int g_failed = 0;
+static ID3D11Device1 *g_device = NULL;
+static ID3D11DeviceContext *g_context = NULL;
+static sdl3_get_props_fn p_texture_props = NULL;
+static sdl3_get_pointer_fn p_get_pointer = NULL;
+
 int spider_gpu_requested(void) {
-  return 0;
+  return spider_setting_bool("gpu", NULL);
 }
 
 void spider_gpu_prepare_sdl(void) {
+  if (spider_gpu_requested()) {
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
+  }
+}
+
+static void fail(const char *why) {
+  if (!g_failed) {
+    spider_message(SPIDER_MSG_ERROR,
+                   "gpu: %s; pages may stop updating. Run :set gpu false and restart.", why);
+    spider_ui_flash("GPU painting failed, see :messages");
+  }
+  g_failed = 1;
+  g_ready = 0;
 }
 
 int spider_gpu_init(SDL_Renderer *renderer) {
-  (void)renderer;
-  if (spider_setting_bool("gpu", NULL)) {
-    spider_message(SPIDER_MSG_WARNING, "gpu: shared-texture painting is Linux-only for now");
+  if (!spider_gpu_requested() || g_ready || g_failed) {
+    return g_ready;
   }
-  return 0;
+  HMODULE sdl3 = GetModuleHandleW(L"SDL3.dll");
+  sdl3_get_props_fn renderer_props =
+      sdl3 ? (sdl3_get_props_fn)(void *)GetProcAddress(sdl3, "SDL_GetRendererProperties") : NULL;
+  p_texture_props =
+      sdl3 ? (sdl3_get_props_fn)(void *)GetProcAddress(sdl3, "SDL_GetTextureProperties") : NULL;
+  p_get_pointer =
+      sdl3 ? (sdl3_get_pointer_fn)(void *)GetProcAddress(sdl3, "SDL_GetPointerProperty") : NULL;
+  if (!renderer_props || !p_texture_props || !p_get_pointer) {
+    spider_message(SPIDER_MSG_WARNING, "gpu: needs SDL3 (sdl2-compat); using normal painting");
+    g_failed = 1;
+    return 0;
+  }
+  ID3D11Device *device =
+      p_get_pointer(renderer_props(renderer), "SDL.renderer.d3d11.device", NULL);
+  if (!device) {
+    spider_message(SPIDER_MSG_WARNING,
+                   "gpu: needs SDL's direct3d11 renderer; using normal painting");
+    g_failed = 1;
+    return 0;
+  }
+  if (FAILED(ID3D11Device_QueryInterface(device, &IID_ID3D11Device1, (void **)&g_device))) {
+    spider_message(SPIDER_MSG_WARNING, "gpu: Direct3D 11.1 is not available; using normal painting");
+    g_failed = 1;
+    return 0;
+  }
+  SDL_Texture *probe = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_BGRA32,
+                                         SDL_TEXTUREACCESS_STATIC, 1, 1);
+  void *probe_texture =
+      probe ? p_get_pointer(p_texture_props(probe), "SDL.texture.d3d11.texture", NULL) : NULL;
+  if (probe) {
+    SDL_DestroyTexture(probe);
+  }
+  if (!probe_texture) {
+    ID3D11Device1_Release(g_device);
+    g_device = NULL;
+    spider_message(SPIDER_MSG_WARNING,
+                   "gpu: cannot reach SDL's Direct3D textures; using normal painting");
+    g_failed = 1;
+    return 0;
+  }
+  ID3D11Device1_GetImmediateContext(g_device, &g_context);
+  g_ready = 1;
+  spider_message(SPIDER_MSG_INFO, "gpu: pages are drawn through shared Direct3D 11 textures");
+  return 1;
 }
 
 int spider_gpu_ready(void) {
-  return 0;
+  return g_ready && !g_failed;
 }
 
 int spider_gpu_paint(SDL_Renderer *renderer, SDL_Texture **slot, int *slot_w, int *slot_h,
                      const cef_accelerated_paint_info_t *info) {
-  (void)renderer, (void)slot, (void)slot_w, (void)slot_h, (void)info;
-  return 0;
+  if (!spider_gpu_ready() || !info || !info->shared_texture_handle) {
+    return 0;
+  }
+  ID3D11Texture2D *source = NULL;
+  HRESULT opened = ID3D11Device1_OpenSharedResource1(g_device, info->shared_texture_handle,
+                                                     &IID_ID3D11Texture2D, (void **)&source);
+  if (FAILED(opened)) {
+    char why[96];
+    snprintf(why, sizeof(why), "cannot open Chromium's shared texture (0x%08lx)",
+             (unsigned long)opened);
+    fail(why);
+    return 0;
+  }
+  D3D11_TEXTURE2D_DESC desc;
+  ID3D11Texture2D_GetDesc(source, &desc);
+  Uint32 format = info->format == CEF_COLOR_TYPE_RGBA_8888 ? SDL_PIXELFORMAT_RGBA32
+                                                           : SDL_PIXELFORMAT_BGRA32;
+  if (!*slot || *slot_w != (int)desc.Width || *slot_h != (int)desc.Height) {
+    if (*slot) {
+      SDL_DestroyTexture(*slot);
+    }
+    *slot = SDL_CreateTexture(renderer, format, SDL_TEXTUREACCESS_STATIC, (int)desc.Width,
+                              (int)desc.Height);
+    if (*slot) {
+      SDL_SetTextureBlendMode(*slot, SDL_BLENDMODE_NONE);
+    }
+    *slot_w = (int)desc.Width;
+    *slot_h = (int)desc.Height;
+  }
+  ID3D11Texture2D *target =
+      *slot ? p_get_pointer(p_texture_props(*slot), "SDL.texture.d3d11.texture", NULL) : NULL;
+  if (!target) {
+    ID3D11Texture2D_Release(source);
+    fail("cannot reach SDL's Direct3D texture");
+    return 0;
+  }
+  ID3D11DeviceContext_CopyResource(g_context, (ID3D11Resource *)target, (ID3D11Resource *)source);
+  ID3D11DeviceContext_Flush(g_context);
+  ID3D11Texture2D_Release(source);
+  return 1;
 }
 
 #else

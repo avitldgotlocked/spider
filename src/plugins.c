@@ -1,5 +1,7 @@
 #include "spider.h"
 
+#include <gio/gio.h>
+
 #include <stdio.h>
 #include <string.h>
 
@@ -17,7 +19,6 @@ typedef struct {
 } request_t;
 
 static GHashTable *g_owned = NULL;
-static GHashTable *g_package_dirs = NULL;
 
 static char *plugins_dir(void) {
   return g_build_filename(g_get_user_config_dir(), "spider", "plugins", NULL);
@@ -83,7 +84,6 @@ static void drop_tracked(const char *owner) {
 
 void spider_plugins_on_unload(luakit_t *kit, const char *id, void *data) {
   (void)kit, (void)data;
-  spider_lua_owner_bump(id);
   spider_lua_ext_drop_owner(id);
   spider_lua_drop_owner(id);
   drop_tracked(id);
@@ -99,36 +99,6 @@ static int find_plugin(const char *id, luakit_plugin_info_t *out) {
     }
   }
   return 0;
-}
-
-static void add_package_dirs(void) {
-  luakit_t *kit = spider_lua_kit();
-  lua_State *s = kit ? luakit_state(kit) : NULL;
-  if (!s) {
-    return;
-  }
-  if (!g_package_dirs) {
-    g_package_dirs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  }
-  char *root = plugins_dir();
-  for (size_t i = 0; i < luakit_plugin_count(kit); i++) {
-    luakit_plugin_info_t info;
-    if (luakit_plugin_at(kit, i, &info) != LUAKIT_OK || !info.dir ||
-        strcmp(info.dir, root) == 0 || g_hash_table_contains(g_package_dirs, info.dir)) {
-      continue;
-    }
-    g_hash_table_add(g_package_dirs, g_strdup(info.dir));
-    lua_getglobal(s, "package");
-    lua_getfield(s, -1, "path");
-    char *path = g_strdup_printf("%s/?.lua;%s/?/init.lua;%s", info.dir, info.dir,
-                                 lua_tostring(s, -1));
-    lua_pop(s, 1);
-    lua_pushstring(s, path);
-    lua_setfield(s, -2, "path");
-    lua_pop(s, 1);
-    g_free(path);
-  }
-  g_free(root);
 }
 
 static void apply_disabled(void) {
@@ -183,7 +153,6 @@ void spider_plugins_load_all(void) {
   char *dir = plugins_dir();
   luakit_plugin_scan(kit, dir);
   g_free(dir);
-  add_package_dirs();
   apply_disabled();
   GHashTable *before = loaded_set();
   spider_lua_enter();
@@ -196,9 +165,6 @@ void spider_plugins_load_all(void) {
 void spider_plugins_shutdown(void) {
   if (g_owned) {
     g_hash_table_remove_all(g_owned);
-  }
-  if (g_package_dirs) {
-    g_hash_table_remove_all(g_package_dirs);
   }
 }
 
@@ -233,7 +199,6 @@ int spider_plugin_action(const char *action, const char *id, char *err, size_t e
     }
     luakit_plugin_refresh(kit);
     spider_lua_leave();
-    add_package_dirs();
   }
   if (!find_plugin(id, &info)) {
     char *dir = plugins_dir();
@@ -308,6 +273,133 @@ void spider_plugin_request(const char *action, const char *id) {
   r->action = g_strdup(action);
   r->id = g_strdup(id);
   g_idle_add_full(G_PRIORITY_DEFAULT, request_idle, r, NULL);
+}
+
+static char *g_install_src = NULL;
+static char *g_install_id = NULL;
+
+static int copy_tree(GFile *from, GFile *to, GError **error) {
+  if (g_file_query_file_type(from, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) !=
+      G_FILE_TYPE_DIRECTORY) {
+    return g_file_copy(from, to, G_FILE_COPY_NONE, NULL, NULL, NULL, error);
+  }
+  if (!g_file_make_directory(to, NULL, error)) {
+    return 0;
+  }
+  GFileEnumerator *e = g_file_enumerate_children(from, G_FILE_ATTRIBUTE_STANDARD_NAME,
+                                                 G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, error);
+  if (!e) {
+    return 0;
+  }
+  int ok = 1;
+  GFileInfo *info;
+  while (ok && (info = g_file_enumerator_next_file(e, NULL, error))) {
+    const char *name = g_file_info_get_name(info);
+    GFile *child_from = g_file_get_child(from, name);
+    GFile *child_to = g_file_get_child(to, name);
+    ok = copy_tree(child_from, child_to, error);
+    g_object_unref(child_from);
+    g_object_unref(child_to);
+    g_object_unref(info);
+  }
+  if (ok && error && *error) {
+    ok = 0;
+  }
+  g_object_unref(e);
+  return ok;
+}
+
+static void install_clear(void) {
+  g_free(g_install_src);
+  g_free(g_install_id);
+  g_install_src = NULL;
+  g_install_id = NULL;
+}
+
+static char *install_dest(const char *src, const char *id) {
+  char *dir = plugins_dir();
+  char *dest = g_file_test(src, G_FILE_TEST_IS_DIR)
+                   ? g_build_filename(dir, id, NULL)
+                   : g_strdup_printf("%s%s%s.lua", dir, G_DIR_SEPARATOR_S, id);
+  g_free(dir);
+  return dest;
+}
+
+void spider_plugin_install(const char *arg) {
+  luakit_t *kit = spider_lua_kit();
+  char *path = g_strstrip(g_strdup(arg ? arg : ""));
+  if (!kit || !path[0]) {
+    spider_ui_flash(kit ? "plugin-install: which file or folder?" : "Lua is not running");
+    g_free(path);
+    return;
+  }
+  if (path[0] == '~') {
+    char *full = g_build_filename(g_get_home_dir(), path + 1, NULL);
+    g_free(path);
+    path = full;
+  }
+  char *abs = g_canonicalize_filename(path, NULL);
+  g_free(path);
+  luakit_plugin_info_t info = {0};
+  spider_lua_enter();
+  luakit_status_t rc = luakit_plugin_inspect(kit, abs, &info);
+  spider_lua_leave();
+  char msg[640];
+  if (rc != LUAKIT_OK) {
+    const char *why = info.error && info.id ? info.error : luakit_error(kit);
+    snprintf(msg, sizeof(msg), "can't install %s: %s", abs, why ? why : "not a plugin");
+    spider_message(SPIDER_MSG_ERROR, "%s", msg);
+    spider_ui_flash(msg);
+    g_free(abs);
+    return;
+  }
+  char *dest = install_dest(abs, info.id);
+  if (g_file_test(dest, G_FILE_TEST_EXISTS)) {
+    snprintf(msg, sizeof(msg), "%s is already installed (%s); use :plugin-reload %s", info.id,
+             dest, info.id);
+    spider_ui_flash(msg);
+    g_free(dest);
+    g_free(abs);
+    return;
+  }
+  g_free(dest);
+  install_clear();
+  g_install_src = abs;
+  g_install_id = g_strdup(info.id);
+  snprintf(msg, sizeof(msg), "install %s%s%s%s%s? y/n", info.name ? info.name : info.id,
+           info.version ? " " : "", info.version ? info.version : "",
+           info.author ? " by " : "", info.author ? info.author : "");
+  spider_ui_confirm("plugin-install", msg);
+}
+
+void spider_plugin_install_finish(int yes) {
+  if (!yes || !g_install_src || !g_install_id) {
+    install_clear();
+    return;
+  }
+  char *dir = plugins_dir();
+  g_mkdir_with_parents(dir, 0700);
+  g_free(dir);
+  char *dest = install_dest(g_install_src, g_install_id);
+  GFile *from = g_file_new_for_path(g_install_src);
+  GFile *to = g_file_new_for_path(dest);
+  GError *error = NULL;
+  int ok = copy_tree(from, to, &error);
+  g_object_unref(from);
+  g_object_unref(to);
+  if (!ok) {
+    char msg[512];
+    snprintf(msg, sizeof(msg), "can't copy %s to %s: %s", g_install_src, dest,
+             error ? error->message : "error");
+    spider_message(SPIDER_MSG_ERROR, "%s", msg);
+    spider_ui_flash(msg);
+    g_clear_error(&error);
+  } else {
+    spider_message(SPIDER_MSG_INFO, "installed plugin %s into %s", g_install_id, dest);
+    spider_plugin_request("load", g_install_id);
+  }
+  g_free(dest);
+  install_clear();
 }
 
 static const char *state_name(luakit_plugin_state_t state) {

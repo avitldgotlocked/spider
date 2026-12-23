@@ -9,9 +9,8 @@
 # To build against a local LuaKit checkout instead (when working on LuaKit itself):
 #   cmake -B build -DFETCHCONTENT_SOURCE_DIR_LUAKIT=/path/to/LuaKit
 
-set(LUAKIT_RELEASE "1.0.0" CACHE STRING "LuaKit release spider is built with")
-set(LUAKIT_RELEASE_SHA256 "3fbdfb547a77c90f72824002d14cf97202945b225abf13c8effd68c0ea4c8c7c"
-  CACHE STRING "SHA-256 of the LuaKit release archive")
+set(LUAKIT_RELEASE "1.0.1")
+set(LUAKIT_RELEASE_SHA256 "b8a99100feff5f4418ece30b033f00d83af10b0f171de2e522f775292f5ad465")
 
 include(FetchContent)
 if(POLICY CMP0135)
@@ -21,6 +20,7 @@ endif()
 FetchContent_Declare(luakit
   URL "https://sourceror.xyz/avitld/LuaKit/archive/${LUAKIT_RELEASE}.tar.gz"
   URL_HASH SHA256=${LUAKIT_RELEASE_SHA256}
+  DOWNLOAD_NAME "luakit-${LUAKIT_RELEASE}.tar.gz"
   DOWNLOAD_DIR "${CMAKE_SOURCE_DIR}/third_party"
   SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/luakit-${LUAKIT_RELEASE}"
   BINARY_DIR "${CMAKE_BINARY_DIR}/luakit")
