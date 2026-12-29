@@ -16,14 +16,6 @@ typedef struct {
 
 static pending_t g_pending;
 
-static char *marks_path(void) {
-  char *dir = g_build_filename(g_get_user_data_dir(), "spider", "state", NULL);
-  g_mkdir_with_parents(dir, 0700);
-  char *path = g_build_filename(dir, "marks", NULL);
-  g_free(dir);
-  return path;
-}
-
 static void request_position(spider_client_t *client, char name) {
   if (!client || !client->browser) {
     return;
@@ -48,7 +40,7 @@ void spider_marks_begin(int jump) {
 }
 
 static int global_lookup(char name, char **url, int *x, int *y) {
-  char *path = marks_path();
+  char *path = spider_state_path("marks");
   char *text = NULL;
   int found = 0;
   if (g_file_get_contents(path, &text, NULL, NULL)) {
@@ -71,7 +63,7 @@ static int global_lookup(char name, char **url, int *x, int *y) {
 }
 
 static void global_store(char name, int x, int y, const char *url) {
-  char *path = marks_path();
+  char *path = spider_state_path("marks");
   char *text = NULL;
   GString *out = g_string_new("");
   if (g_file_get_contents(path, &text, NULL, NULL)) {

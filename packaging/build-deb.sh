@@ -10,7 +10,8 @@ apt-get install -y --no-install-recommends \
   libxdamage-dev libxrandr-dev libpango1.0-dev libdrm-dev
 version="${1:-}"
 build="${SPIDER_PACKAGE_BUILD:-/tmp/spider-build-deb}"
-dist="${SPIDER_DIST_DIR:-dist}"
+project_version=$(sed -n 's/^project(spider VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+dist="${SPIDER_DIST_DIR:-dist/${version:-$project_version}}"
 cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release ${version:+-DSPIDER_PACKAGE_VERSION="$version"} \
   ${SPIDER_CMAKE_ARGS:-}
 cmake --build "$build" -j "${SPIDER_JOBS:-$(nproc)}"

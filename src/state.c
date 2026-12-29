@@ -16,6 +16,7 @@ static char **g_matches = NULL;
 static int g_match_count = 0;
 static int g_match_index = -1;
 static int g_walking = 0;
+static char g_walk_query[4096];
 static char g_fill_prefix[512];
 
 static char **g_commands_used = NULL;
@@ -27,14 +28,6 @@ static char **g_history_urls = NULL;
 static char **g_history_titles = NULL;
 static int g_history_count = 0;
 static int g_history_index = 0;
-
-static char *data_file(const char *name) {
-  char *dir = g_build_filename(g_get_user_data_dir(), "spider", "state", NULL);
-  g_mkdir_with_parents(dir, 0700);
-  char *path = g_build_filename(dir, name, NULL);
-  g_free(dir);
-  return path;
-}
 
 static char g_startup_target[16] = "tab";
 
@@ -52,6 +45,19 @@ void spider_set_startup_url(const char *url) {
 
 const char *spider_startup_url(void) {
   return g_startup_url;
+}
+
+char *spider_state_path(const char *name) {
+  char *dir = g_build_filename(g_get_user_data_dir(), "spider", "state", NULL);
+  g_mkdir_with_parents(dir, 0700);
+  char *path = g_build_filename(dir, name, NULL);
+  g_free(dir);
+  return path;
+}
+
+void spider_set_string(char **slot, const char *value) {
+  g_free(*slot);
+  *slot = g_strdup(value ? value : "");
 }
 
 const char *spider_prompt_match(int index) {
@@ -74,14 +80,7 @@ char *spider_key_menu(void) {
     g_string_append_printf(text, "%-18s %s\n", spider_key_name(i),
                            spider_key_action(i));
   }
-  g_string_append(text,
-                  "\nCommands: open, tab-open, buffer, tab, tab-next, tab-prev,\n"
-                  "tab-close, tab-undo, back, forward, reload, reload-bypass,\n"
-                  "scroll, scroll-page, scroll-end, zoom, yank, find-next,\n"
-                  "find-prev, hint, hint-tab, hint-yank, hint-download,\n"
-                  "quickmark, quickmark-save, bookmark-add, downloads,\n"
-                  "password-fill, session-restore, insert, edit, help, stop,\n"
-                  "set, bind, unbind, quit, adblock, adblock-update\n");
+  g_string_append(text, "\nEvery command: type : and press Tab to list them with their help.\n");
   return g_string_free(text, FALSE);
 }
 
@@ -92,7 +91,7 @@ const char *spider_home_url(void) {
   char *logo_uri = g_filename_to_uri(logo_path, NULL, NULL);
   g_free(logo_path);
   char *html = spider_startpage_html(logo_uri);
-  char *page = data_file("home.html");
+  char *page = spider_state_path("home.html");
   g_file_set_contents(page, html, -1, NULL);
   g_free(html);
   g_free(logo_uri);
@@ -144,14 +143,14 @@ void spider_session_save(void) {
   }
   char *text = g_strdup_printf("%d\n%s", active_written, body->str);
   g_string_free(body, TRUE);
-  char *path = data_file("session");
+  char *path = spider_state_path("session");
   g_file_set_contents(path, text, -1, NULL);
   g_free(text);
   g_free(path);
 }
 
 static char *read_session(void) {
-  char *path = data_file("session");
+  char *path = spider_state_path("session");
   char *text = NULL;
   if (!g_file_get_contents(path, &text, NULL, NULL)) {
     text = NULL;
@@ -257,7 +256,7 @@ void spider_history_add(const char *url, const char *title) {
   if (!usable_url(url) || spider_is_home_url(url)) {
     return;
   }
-  char *path = data_file("history");
+  char *path = spider_state_path("history");
   char *existing = NULL;
   if (g_file_get_contents(path, &existing, NULL, NULL) && existing) {
     char *last = existing + strlen(existing);
@@ -337,7 +336,7 @@ static void render_history(void) {
 
 void spider_history_show(void) {
   clear_history_list();
-  char *path = data_file("history");
+  char *path = spider_state_path("history");
   char *text = NULL;
   if (g_file_get_contents(path, &text, NULL, NULL)) {
     char *cursor = text;
@@ -512,7 +511,7 @@ static int compare_candidates(gconstpointer a, gconstpointer b) {
 }
 
 static char **read_rows(const char *name, int *count, int limit) {
-  char *path = data_file(name);
+  char *path = spider_state_path(name);
   char *text = NULL;
   *count = 0;
   if (!g_file_get_contents(path, &text, NULL, NULL)) {
@@ -680,6 +679,26 @@ static void add_pick_matches(const char *query) {
   g_array_free(ranked, TRUE);
 }
 
+static void add_login_matches(const char *query) {
+  GArray *ranked = g_array_new(FALSE, FALSE, sizeof(candidate_t));
+  for (int i = 0; i < spider_login_pick_count(); i++) {
+    const char *label = spider_login_pick_label(i);
+    int score = spider_completion_score(label, NULL, query);
+    if (score >= 0) {
+      candidate_t c = {g_strdup_printf("%d", i + 1), g_strdup(label), NULL, score, i};
+      g_array_append_val(ranked, c);
+    }
+  }
+  g_array_sort(ranked, compare_candidates);
+  for (guint i = 0; i < ranked->len; i++) {
+    candidate_t *c = &g_array_index(ranked, candidate_t, i);
+    add_match_labeled(c->url, c->title);
+    g_free(c->url);
+    g_free(c->title);
+  }
+  g_array_free(ranked, TRUE);
+}
+
 static void add_lua_match(const char *value, const char *label, void *data) {
   (void)data;
   add_match_labeled(value, label);
@@ -701,6 +720,10 @@ static void rebuild_matches(const char *text) {
   }
   if (prompt == SPIDER_PROMPT_PICK) {
     add_pick_matches(line);
+    return;
+  }
+  if (prompt == SPIDER_PROMPT_LOGIN_PICK) {
+    add_login_matches(line);
     return;
   }
   if (prompt != SPIDER_PROMPT_COMMAND) {
@@ -734,6 +757,15 @@ static void rebuild_matches(const char *text) {
       stem += 3;
     }
     add_url_matches(stem, 1, 1);
+  } else if (strcmp(command, "import-bookmarks") == 0) {
+    static const char *const sources[] = {"firefox", "chrome", "chromium"};
+    for (int i = 0; i < 3; i++) {
+      if (g_str_has_prefix(sources[i], stem)) {
+        add_match_labeled(sources[i], sources[i]);
+      }
+    }
+  } else if (strcmp(command, "bookmark-delete") == 0) {
+    spider_bookmarks_complete(stem, add_lua_match, NULL);
   } else if (spider_lua_has_completion(command)) {
     spider_lua_complete(command, stem, add_lua_match, NULL);
   } else if (strcmp(command, "plugin-load") == 0 || strcmp(command, "plugin-unload") == 0 ||
@@ -799,7 +831,7 @@ static void load_command_history(void) {
   g_free(g_commands_used);
   g_commands_used = NULL;
   g_command_count = 0;
-  char *path = data_file("commands");
+  char *path = spider_state_path("commands");
   char *text = NULL;
   if (!g_file_get_contents(path, &text, NULL, NULL)) {
     g_free(path);
@@ -829,7 +861,7 @@ void spider_note_command(const char *line) {
   if (!line || !line[0]) {
     return;
   }
-  char *path = data_file("commands");
+  char *path = spider_state_path("commands");
   char *row = g_strdup_printf("%s\n", line);
   GFile *file = g_file_new_for_path(path);
   GFileOutputStream *stream =
@@ -846,6 +878,23 @@ void spider_note_command(const char *line) {
   g_object_unref(file);
   g_free(row);
   g_free(path);
+}
+
+int spider_prompt_delete_bookmark(void) {
+  if (spider_ui()->mode != SPIDER_MODE_COMMAND || spider_ui()->prompt != SPIDER_PROMPT_BOOKMARK) {
+    return 0;
+  }
+  const char *selected = spider_prompt_selected();
+  if (!selected) {
+    spider_ui_flash("highlight a bookmark first (Tab or Down)");
+    return 1;
+  }
+  char *url = g_strdup(selected);
+  spider_bookmark_delete(NULL, url);
+  g_free(url);
+  spider_ui_set_entry(g_walking ? g_walk_query : "");
+  spider_prompt_changed();
+  return 1;
 }
 
 void spider_complete(int direction) {
@@ -880,6 +929,7 @@ void spider_complete(int direction) {
     }
   }
   if (!g_walking) {
+    snprintf(g_walk_query, sizeof(g_walk_query), "%s", text ? text : "");
     rebuild_matches(text);
     g_walking = 1;
     g_match_index = -1;

@@ -60,6 +60,107 @@ static int find_tab(spider_client_t *client) {
 
 static int g_last_id = 0;
 
+static long long now_seconds(void) {
+  return g_get_monotonic_time() / G_USEC_PER_SEC;
+}
+
+static void close_host(spider_client_t *client);
+static void create_browser_view(spider_client_t *client, const char *url);
+
+void spider_tab_wake(spider_client_t *client) {
+  if (!client || !client->asleep || client->closing) {
+    return;
+  }
+  if (client->browser) {
+    client->wake_pending = 1;
+    return;
+  }
+  client->asleep = 0;
+  client->sleep_pending = 0;
+  client->wake_pending = 0;
+  client->first_load_done = 0;
+  client->last_seen = now_seconds();
+  create_browser_view(client, client->url);
+  spider_ui_refresh();
+}
+
+static int may_sleep(spider_client_t *tab, int ignore_time) {
+  if (!tab || tab == spider_tab_active() || tab->asleep || tab->sleep_pending || tab->closing ||
+      tab->pinned || tab->is_private || tab->loading || !tab->browser || tab->dirty_frames > 0) {
+    return 0;
+  }
+  char host[512];
+  if (!spider_setting_bool("tabs.sleep", spider_url_host(tab->url, host, sizeof(host)) ? host
+                                                                                    : NULL) &&
+      !ignore_time) {
+    return 0;
+  }
+  if (ignore_time) {
+    return 1;
+  }
+  long long after = (long long)spider_setting_int("tabs.sleep-after", NULL) * 60;
+  return now_seconds() - tab->last_seen >= after;
+}
+
+static void ask_to_sleep(spider_client_t *tab) {
+  tab->sleep_pending = 1;
+  char *js = g_strdup_printf(
+      "(function(){var m=[].slice.call(document.querySelectorAll('video,audio'));"
+      "var busy=m.some(function(e){return !e.paused&&!e.ended&&!e.muted&&e.volume>0;})"
+      "||!!document.pictureInPictureElement||!!document.fullscreenElement;"
+      "console.log('spider:sleep\\t%d\\t'+(busy?1:0));})();",
+      tab->id);
+  spider_exec_js(tab->browser, js);
+  g_free(js);
+}
+
+int spider_tab_sleep_message(spider_client_t *client, const char *message) {
+  if (!g_str_has_prefix(message, "spider:sleep\t")) {
+    return 0;
+  }
+  const char *rest = message + strlen("spider:sleep\t");
+  spider_client_t *tab = spider_tab_by_id(atoi(rest));
+  const char *busy = strchr(rest, '\t');
+  (void)client;
+  if (!tab || !tab->sleep_pending) {
+    return 1;
+  }
+  tab->sleep_pending = 0;
+  if (busy && busy[1] == '1') {
+    tab->last_seen = now_seconds();
+    return 1;
+  }
+  if (tab == spider_tab_active() || tab->closing || tab->pinned || !tab->browser) {
+    return 1;
+  }
+  tab->asleep = 1;
+  tab->client.base.add_ref(&tab->client.base);
+  close_host(tab);
+  spider_ui_refresh();
+  return 1;
+}
+
+int spider_tabs_sleep_now(int index) {
+  int asked = 0;
+  for (int i = 0; i < g_count; i++) {
+    if ((index < 0 || i == index) && may_sleep(g_tabs[i], 1)) {
+      ask_to_sleep(g_tabs[i]);
+      asked++;
+    }
+  }
+  return asked;
+}
+
+static gboolean sleep_tick(gpointer data) {
+  (void)data;
+  for (int i = 0; i < g_count; i++) {
+    if (may_sleep(g_tabs[i], 0)) {
+      ask_to_sleep(g_tabs[i]);
+    }
+  }
+  return G_SOURCE_CONTINUE;
+}
+
 static void select_index(int index) {
   if (g_count == 0) {
     g_active = -1;
@@ -76,7 +177,11 @@ static void select_index(int index) {
   g_active = index;
   if (before && before != g_tabs[g_active]) {
     g_last_id = before->id;
+    before->last_seen = now_seconds();
   }
+  g_tabs[g_active]->last_seen = now_seconds();
+  g_tabs[g_active]->sleep_pending = 0;
+  spider_tab_wake(g_tabs[g_active]);
   spider_ui_select_tab(g_tabs[g_active]);
   if (before != g_tabs[g_active]) {
     spider_lua_emit("tab_selected", g_tabs[g_active], NULL, NULL);
@@ -158,6 +263,7 @@ void spider_tab_devtools(spider_client_t *client, int toggle, int x, int y) {
 }
 
 void spider_tab_set_url(spider_client_t *client, const char *url) {
+  spider_page_state_url_changed(client, client->url, url);
   free(client->url);
   client->url = strdup(url ? url : "");
   spider_session_save();
@@ -209,6 +315,12 @@ void spider_open_url(spider_client_t *client, const char *text) {
   spider_normalize_url(text, url, sizeof(url));
   if (spider_should_open_external(url)) {
     spider_open_external(url);
+    return;
+  }
+  if (client->asleep && !client->browser) {
+    free(client->url);
+    client->url = strdup(url);
+    spider_tab_wake(client);
     return;
   }
   if (!client->browser || !client->first_load_done) {
@@ -285,16 +397,7 @@ static void create_browser_view(spider_client_t *client, const char *url) {
     settings.windowless_frame_rate = 60;
   }
   char host[512] = "";
-  if (url && url[0]) {
-    GUri *uri = g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL);
-    if (uri) {
-      const char *parsed = g_uri_get_host(uri);
-      if (parsed) {
-        snprintf(host, sizeof(host), "%s", parsed);
-      }
-      g_uri_unref(uri);
-    }
-  }
+  spider_url_host(url, host, sizeof(host));
   if (!spider_config_javascript(host[0] ? host : NULL)) {
     settings.javascript = STATE_DISABLED;
   }
@@ -306,8 +409,9 @@ static void create_browser_view(spider_client_t *client, const char *url) {
   (void)ua;
   cef_request_context_t *context = client->is_private ? private_context() : NULL;
   cef_string_t cef_url = spider_cef_string(url && url[0] ? url : "about:blank");
+  cef_dictionary_value_t *extra = spider_adblock_extra_info();
   int created = cef_browser_host_create_browser(
-      &info, &client->client, &cef_url, &settings, NULL, context);
+      &info, &client->client, &cef_url, &settings, extra, context);
   cef_string_clear(&cef_url);
   if (!created) {
     client->client.base.release(&client->client.base);
@@ -318,6 +422,7 @@ static spider_client_t *tab_create(const char *url, int index, int is_private) {
   spider_client_t *client = spider_client_create();
   client->url = strdup(url && url[0] ? url : "");
   client->is_private = is_private;
+  client->last_seen = now_seconds();
   if (is_private) {
     g_private_tabs++;
   }
@@ -383,6 +488,22 @@ void spider_tab_on_created(spider_client_t *client, cef_browser_t *browser) {
 
 void spider_tab_on_closed(spider_client_t *client) {
   int index = find_tab(client);
+  if (index >= 0 && client->asleep && !client->closing) {
+    if (client->browser) {
+      client->browser->base.release(&client->browser->base);
+      client->browser = NULL;
+    }
+    spider_ui_remove_tab(client);
+    client->page_w = 0;
+    client->page_h = 0;
+    client->loading = 0;
+    if (client->wake_pending || client == spider_tab_active()) {
+      spider_tab_wake(client);
+    }
+    spider_ui_refresh();
+    return;
+  }
+  int was_asleep = client->asleep;
   if (index >= 0) {
     spider_lua_emit("tab_closed", client, client->url, NULL);
     spider_lua_tab_closed(client);
@@ -406,6 +527,10 @@ void spider_tab_on_closed(spider_client_t *client) {
       g_active = g_count - 1;
     }
   }
+  if (was_asleep) {
+    client->asleep = 0;
+    client->client.base.release(&client->client.base);
+  }
   if (g_count == 0) {
     g_active = -1;
     spider_session_save();
@@ -428,7 +553,7 @@ static void close_host(spider_client_t *client) {
   if (!host) {
     return;
   }
-  host->close_browser(host, 0);
+  host->close_browser(host, client->force_unload ? 1 : 0);
   host->base.release(&host->base);
 }
 
@@ -440,10 +565,17 @@ void spider_tab_close(spider_client_t *client) {
     spider_ui_flash("tab is pinned (tab-close -f, or tab-pin to unpin)");
     return;
   }
+  if (spider_page_ask_close(client)) {
+    return;
+  }
   if (client->url && client->url[0] && strcmp(client->url, "about:blank") != 0) {
     spider_remember_closed(client->url, spider_tab_index(client));
   }
   client->closing = 1;
+  if (client->asleep && !client->browser) {
+    spider_tab_on_closed(client);
+    return;
+  }
   close_host(client);
 }
 
@@ -511,6 +643,8 @@ void spider_try_boot(void) {
   spider_config_load();
   spider_settings_go_live();
   g_idle_add_full(G_PRIORITY_DEFAULT, emit_startup, NULL, NULL);
+  g_timeout_add_seconds(60, sleep_tick, NULL);
+  spider_update_start();
   spider_adblock_start();
   spider_home_url();
   spider_apply_cookies();

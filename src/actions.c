@@ -9,9 +9,6 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
-#include <wincred.h>
-#else
-#include <libsecret/secret.h>
 #endif
 
 #include "include/capi/cef_request_context_capi.h"
@@ -19,34 +16,6 @@
 
 #define SPIDER_MARKER "\x1eSPIDER\x1e"
 #define SPIDER_CLOSED_MAX 50
-#define SPIDER_DOWNLOAD_MAX 64
-
-typedef struct {
-  uint32_t id;
-  char *name;
-  char *path;
-  int percent;
-  int state;
-  int cancel_pending;
-  int finished_reported;
-  cef_download_item_callback_t *callback;
-} spider_download_t;
-
-static struct {
-  cef_before_download_callback_t *callback;
-  uint32_t id;
-} g_download_prompt;
-
-typedef struct {
-  char *url;
-  char *title;
-} spider_bookmark_t;
-
-typedef struct {
-  char *host;
-  char *user;
-  char *pass;
-} spider_login_t;
 
 typedef struct {
   spider_client_t *client;
@@ -54,17 +23,8 @@ typedef struct {
   char *title;
 } spider_edit_t;
 
-static spider_download_t g_downloads[SPIDER_DOWNLOAD_MAX];
-static int g_download_count = 0;
-static int g_download_index = 0;
 
-static spider_bookmark_t *g_bookmarks = NULL;
-static int g_bookmark_count = 0;
-static int g_bookmark_index = 0;
 
-static spider_login_t *g_logins = NULL;
-static int g_login_count = 0;
-static int g_login_index = 0;
 
 typedef struct {
   char *url;
@@ -73,10 +33,6 @@ typedef struct {
 
 static spider_closed_t g_closed[SPIDER_CLOSED_MAX];
 static int g_closed_count = 0;
-static int g_capture_mark = 0;
-static char g_pending_host[512];
-static char g_pending_user[512];
-static char g_pending_pass[512];
 
 static int g_editor_busy = 0;
 
@@ -109,16 +65,6 @@ static const char *k_content_hook =
     "console.log('spider:login\\t'+location.host+'\\t'+(user?user.value:'')+'\\t'+(pass?pass.value:''));"
     "},true);})();";
 
-#ifndef _WIN32
-static const SecretSchema k_secret_schema = {
-    "local.spider.Login",
-    SECRET_SCHEMA_NONE,
-    {
-        {"host", SECRET_SCHEMA_ATTRIBUTE_STRING},
-        {"user", SECRET_SCHEMA_ATTRIBUTE_STRING},
-        {NULL, 0},
-    }};
-#endif
 
 static cef_browser_host_t *host_of(spider_client_t *client) {
   if (!client || !client->browser) {
@@ -131,92 +77,6 @@ static void host_done(cef_browser_host_t *host) {
   if (host) {
     host->base.release(&host->base);
   }
-}
-
-static char *js_string(const char *text) {
-  GString *out = g_string_new("\"");
-  for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p;
-       p++) {
-    if (*p == '\\' || *p == '"') {
-      g_string_append_c(out, '\\');
-      g_string_append_c(out, (char)*p);
-    } else if (*p == '\n') {
-      g_string_append(out, "\\n");
-    } else if (*p == '\r') {
-      g_string_append(out, "\\r");
-    } else if (*p < 32) {
-      g_string_append_printf(out, "\\u%04x", *p);
-    } else {
-      g_string_append_c(out, (char)*p);
-    }
-  }
-  g_string_append_c(out, '"');
-  return g_string_free(out, FALSE);
-}
-
-static char *data_file(const char *name) {
-  char *dir = g_build_filename(g_get_user_data_dir(), "spider", "state", NULL);
-  g_mkdir_with_parents(dir, 0700);
-  char *path = g_build_filename(dir, name, NULL);
-  g_free(dir);
-  return path;
-}
-
-static void host_from_url(const char *url, char *out, size_t out_len) {
-  const char *start = strstr(url ? url : "", "://");
-  start = start ? start + 3 : (url ? url : "");
-  size_t i = 0;
-  while (start[i] && start[i] != '/' && start[i] != ':' && start[i] != '?' &&
-         i + 1 < out_len) {
-    out[i] = start[i];
-    i++;
-  }
-  out[i] = '\0';
-}
-
-static char *escape_field(const char *text) {
-  GString *out = g_string_new("");
-  for (const char *p = text ? text : ""; *p; p++) {
-    if (*p == '\\') {
-      g_string_append(out, "\\\\");
-    } else if (*p == '\t') {
-      g_string_append(out, "\\t");
-    } else if (*p == '\n' || *p == '\r') {
-      g_string_append(out, "\\n");
-    } else {
-      g_string_append_c(out, *p);
-    }
-  }
-  return g_string_free(out, FALSE);
-}
-
-static char *unescape_field(const char *text, const char **end) {
-  GString *out = g_string_new("");
-  const char *p = text ? text : "";
-  while (*p && *p != '\t' && *p != '\n') {
-    if (*p == '\\' && p[1]) {
-      p++;
-      if (*p == 't') {
-        g_string_append_c(out, '\t');
-      } else if (*p == 'n') {
-        g_string_append_c(out, '\n');
-      } else {
-        g_string_append_c(out, *p);
-      }
-    } else {
-      g_string_append_c(out, *p);
-    }
-    p++;
-  }
-  if (end) {
-    *end = p;
-  }
-  return g_string_free(out, FALSE);
-}
-
-static void replace_owned(char **slot, const char *value) {
-  g_free(*slot);
-  *slot = g_strdup(value ? value : "");
 }
 
 void spider_scroll(spider_client_t *client, int dx, int dy) {
@@ -360,8 +220,8 @@ static void finish_edit(GPid pid, gint status, gpointer data) {
     contents = g_strdup("");
   }
   if (job->client && spider_tab_index(job->client) >= 0) {
-    char *value = js_string(contents);
-    char *title = js_string(job->title ? job->title : "");
+    char *value = spider_json_string(contents);
+    char *title = spider_json_string(job->title ? job->title : "");
     char *js = g_strdup_printf(
         "(function(){var el=document.querySelector('[data-spider-edit]');"
         "if(el){el.removeAttribute('data-spider-edit');"
@@ -509,353 +369,6 @@ int spider_take_editor_title(spider_client_t *client, const char *title) {
   return 1;
 }
 
-static void free_bookmarks(void) {
-  for (int i = 0; i < g_bookmark_count; i++) {
-    g_free(g_bookmarks[i].url);
-    g_free(g_bookmarks[i].title);
-  }
-  g_free(g_bookmarks);
-  g_bookmarks = NULL;
-  g_bookmark_count = 0;
-}
-
-static void load_bookmarks(void) {
-  free_bookmarks();
-  char *path = data_file("bookmarks");
-  char *text = NULL;
-  if (!g_file_get_contents(path, &text, NULL, NULL)) {
-    g_free(path);
-    return;
-  }
-  g_free(path);
-  char *cursor = text;
-  while (cursor && *cursor) {
-    char *line = cursor;
-    char *next = strchr(cursor, '\n');
-    if (next) {
-      *next = '\0';
-      cursor = next + 1;
-    } else {
-      cursor = NULL;
-    }
-    if (!line[0]) {
-      continue;
-    }
-    char *tab = strchr(line, '\t');
-    if (tab) {
-      *tab = '\0';
-    }
-    g_bookmarks = g_renew(spider_bookmark_t, g_bookmarks, g_bookmark_count + 1);
-    g_bookmarks[g_bookmark_count].url = g_strdup(line);
-    g_bookmarks[g_bookmark_count].title = g_strdup(tab ? tab + 1 : line);
-    g_bookmark_count++;
-  }
-  g_free(text);
-}
-
-static void write_bookmarks(void) {
-  GString *out = g_string_new("");
-  for (int i = 0; i < g_bookmark_count; i++) {
-    g_string_append(out, g_bookmarks[i].url);
-    g_string_append_c(out, '\t');
-    g_string_append(out, g_bookmarks[i].title);
-    g_string_append_c(out, '\n');
-  }
-  char *path = data_file("bookmarks");
-  g_file_set_contents(path, out->str, (gssize)out->len, NULL);
-  g_free(path);
-  g_string_free(out, TRUE);
-}
-
-static void show_bookmark_panel(void) {
-  GString *text = g_string_new("");
-  if (g_bookmark_count == 0) {
-    g_string_append(text, "no bookmarks\n");
-  }
-  for (int i = 0; i < g_bookmark_count; i++) {
-    g_string_append_printf(text, "%c %s\n    %s\n",
-                           i == g_bookmark_index ? '>' : ' ',
-                           g_bookmarks[i].title, g_bookmarks[i].url);
-  }
-  spider_ui_set_mode(SPIDER_MODE_BOOKMARKS);
-  spider_ui_set_panel(text->str);
-  spider_ui_reveal_panel_line(g_bookmark_index * 2);
-  g_string_free(text, TRUE);
-}
-
-void spider_bookmark_add(spider_client_t *client) {
-  if (!client || !client->url || !client->url[0] ||
-      strcmp(client->url, "about:blank") == 0) {
-    spider_ui_flash("nothing to bookmark");
-    return;
-  }
-  load_bookmarks();
-  char *title = g_strdup(client->title && client->title[0] ? client->title
-                                                           : client->url);
-  for (char *p = title; *p; p++) {
-    if (*p == '\t' || *p == '\n' || *p == '\r') {
-      *p = ' ';
-    }
-  }
-  int found = 0;
-  for (int i = 0; i < g_bookmark_count; i++) {
-    if (strcmp(g_bookmarks[i].url, client->url) == 0) {
-      replace_owned(&g_bookmarks[i].title, title);
-      found = 1;
-      break;
-    }
-  }
-  if (!found) {
-    g_bookmarks = g_renew(spider_bookmark_t, g_bookmarks, g_bookmark_count + 1);
-    g_bookmarks[g_bookmark_count].url = g_strdup(client->url);
-    g_bookmarks[g_bookmark_count].title = g_strdup(title);
-    g_bookmark_count++;
-  }
-  g_free(title);
-  write_bookmarks();
-  spider_ui_flash("bookmarked");
-}
-
-static void render_downloads(void) {
-  GString *text = g_string_new("");
-  if (g_download_count == 0) {
-    g_string_append(text, "no downloads\n");
-  }
-  if (g_download_index >= g_download_count && g_download_count > 0) {
-    g_download_index = g_download_count - 1;
-  }
-  for (int i = 0; i < g_download_count; i++) {
-    spider_download_t *item = &g_downloads[i];
-    const char *state = "canceled";
-    char percent[32];
-    if (item->state == 1) {
-      state = "done";
-    } else if (item->state == 0) {
-      if (item->percent < 0) {
-        snprintf(percent, sizeof(percent), "...");
-      } else {
-        snprintf(percent, sizeof(percent), "%d%%", item->percent);
-      }
-      state = percent;
-    }
-    g_string_append_printf(text, "%c %s  %s  %s\n", i == g_download_index ? '>' : ' ',
-                           item->name ? item->name : "download", state,
-                           item->path ? item->path : "");
-  }
-  if (spider_ui()->mode == SPIDER_MODE_DOWNLOADS) {
-    spider_ui_set_panel(text->str);
-    spider_ui_reveal_panel_line(g_download_index);
-  }
-  g_string_free(text, TRUE);
-}
-
-void spider_show_downloads(void) {
-  spider_ui_set_mode(SPIDER_MODE_DOWNLOADS);
-  render_downloads();
-}
-
-static void free_logins(void) {
-  for (int i = 0; i < g_login_count; i++) {
-    g_free(g_logins[i].host);
-    g_free(g_logins[i].user);
-    g_free(g_logins[i].pass);
-  }
-  g_free(g_logins);
-  g_logins = NULL;
-  g_login_count = 0;
-}
-
-#ifdef _WIN32
-static wchar_t *credential_target(const char *host, const char *user) {
-  char *target = g_strdup_printf("spider/%s/%s", host, user ? user : "*");
-  wchar_t *wide = (wchar_t *)g_utf8_to_utf16(target, -1, NULL, NULL, NULL);
-  g_free(target);
-  return wide;
-}
-
-static void add_login(const char *host, const char *user, const char *pass) {
-  for (int i = 0; i < g_login_count; i++) {
-    if (strcmp(g_logins[i].user, user) == 0) {
-      return;
-    }
-  }
-  g_logins = g_renew(spider_login_t, g_logins, g_login_count + 1);
-  g_logins[g_login_count].host = g_strdup(host);
-  g_logins[g_login_count].user = g_strdup(user);
-  g_logins[g_login_count].pass = g_strdup(pass);
-  g_login_count++;
-}
-
-static void load_credentials(const char *host) {
-  if (!host || !host[0]) {
-    return;
-  }
-  wchar_t *filter = credential_target(host, NULL);
-  DWORD count = 0;
-  PCREDENTIALW *creds = NULL;
-  if (filter && CredEnumerateW(filter, 0, &count, &creds)) {
-    for (DWORD i = 0; i < count; i++) {
-      PCREDENTIALW cred = creds[i];
-      char *user = cred->UserName ? g_utf16_to_utf8((const gunichar2 *)cred->UserName, -1, NULL,
-                                                    NULL, NULL)
-                                  : g_strdup("");
-      char *pass = g_strndup((const char *)cred->CredentialBlob, cred->CredentialBlobSize);
-      if (user) {
-        add_login(host, user, pass);
-      }
-      g_free(user);
-      g_free(pass);
-    }
-    CredFree(creds);
-  }
-  g_free(filter);
-}
-
-static int save_credential(const char *host, const char *user, const char *pass) {
-  wchar_t *target = credential_target(host, user);
-  wchar_t *wide_user = (wchar_t *)g_utf8_to_utf16(user, -1, NULL, NULL, NULL);
-  int ok = 0;
-  if (target && wide_user) {
-    CREDENTIALW cred = {0};
-    cred.Type = CRED_TYPE_GENERIC;
-    cred.TargetName = target;
-    cred.UserName = wide_user;
-    cred.CredentialBlob = (LPBYTE)pass;
-    cred.CredentialBlobSize = (DWORD)strlen(pass);
-    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    ok = CredWriteW(&cred, 0) != 0;
-  }
-  g_free(target);
-  g_free(wide_user);
-  return ok;
-}
-#endif
-
-static void load_logins(const char *host) {
-  free_logins();
-  char *path = data_file("logins");
-  char *text = NULL;
-  if (!g_file_get_contents(path, &text, NULL, NULL)) {
-    text = NULL;
-  }
-  g_free(path);
-  char *cursor = text;
-  while (cursor && *cursor) {
-    char *line = cursor;
-    char *next = strchr(cursor, '\n');
-    if (next) {
-      *next = '\0';
-      cursor = next + 1;
-    } else {
-      cursor = NULL;
-    }
-    const char *pos = line;
-    char *row_host = unescape_field(pos, &pos);
-    char *user = g_strdup("");
-    char *pass = g_strdup("");
-    if (*pos == '\t') {
-      g_free(user);
-      user = unescape_field(pos + 1, &pos);
-      if (*pos == '\t') {
-        g_free(pass);
-        pass = unescape_field(pos + 1, &pos);
-      }
-    }
-    if (host && host[0] && g_ascii_strcasecmp(row_host, host) == 0) {
-      g_logins = g_renew(spider_login_t, g_logins, g_login_count + 1);
-      g_logins[g_login_count].host = row_host;
-      g_logins[g_login_count].user = user;
-      g_logins[g_login_count].pass = pass;
-      g_login_count++;
-    } else {
-      g_free(row_host);
-      g_free(user);
-      g_free(pass);
-    }
-  }
-  g_free(text);
-#ifdef _WIN32
-  load_credentials(host);
-#else
-  GError *error = NULL;
-  GList *list = secret_password_search_sync(&k_secret_schema, SECRET_SEARCH_UNLOCK,
-                                            NULL, &error, "host", host ? host : "",
-                                            NULL);
-  if (error) {
-    g_error_free(error);
-    return;
-  }
-  for (GList *node = list; node; node = node->next) {
-    SecretRetrievable *item = SECRET_RETRIEVABLE(node->data);
-    GHashTable *attrs = secret_retrievable_get_attributes(item);
-    const char *user_name = attrs ? g_hash_table_lookup(attrs, "user") : NULL;
-    SecretValue *value = secret_retrievable_retrieve_secret_sync(item, NULL, NULL);
-    const char *pass = value ? secret_value_get_text(value) : "";
-    int seen = 0;
-    for (int i = 0; i < g_login_count; i++) {
-      if (user_name && strcmp(g_logins[i].user, user_name) == 0) {
-        seen = 1;
-        break;
-      }
-    }
-    if (!seen && user_name) {
-      g_logins = g_renew(spider_login_t, g_logins, g_login_count + 1);
-      g_logins[g_login_count].host = g_strdup(host);
-      g_logins[g_login_count].user = g_strdup(user_name);
-      g_logins[g_login_count].pass = g_strdup(pass ? pass : "");
-      g_login_count++;
-    }
-    if (value) {
-      secret_value_unref(value);
-    }
-    if (attrs) {
-      g_hash_table_unref(attrs);
-    }
-  }
-  if (list) {
-    g_list_free_full(list, g_object_unref);
-  }
-#endif
-}
-
-static void fill_login(spider_client_t *client, const char *user, const char *pass) {
-  char *user_js = js_string(user);
-  char *pass_js = js_string(pass);
-  char *js = g_strdup_printf(
-      "(function(){var user=%s, pass=%s;"
-      "var inputs=Array.prototype.slice.call(document.querySelectorAll('input'));"
-      "function visible(el){return el && el.offsetParent!==null && !el.disabled;}"
-      "var passEl=inputs.filter(function(i){return i.type==='password'&&visible(i);})[0];"
-      "var userEl=inputs.filter(function(i){return i.type!=='password'&&visible(i)&&"
-      "/email|user|login/i.test((i.name||'')+' '+(i.id||'')+' '+(i.type||''));})[0];"
-      "if(!userEl) userEl=inputs.filter(function(i){return (i.type==='text'||i.type==='email'||i.type==='')&&visible(i);})[0];"
-      "function set(el,v){if(!el)return; el.focus(); el.value=v;"
-      "el.dispatchEvent(new Event('input',{bubbles:true}));"
-      "el.dispatchEvent(new Event('change',{bubbles:true}));}"
-      "set(userEl,user); set(passEl,pass);})();",
-      user_js, pass_js);
-  spider_exec_js(client ? client->browser : NULL, js);
-  g_free(js);
-  g_free(user_js);
-  g_free(pass_js);
-}
-
-static void show_login_panel(void) {
-  GString *text = g_string_new("");
-  for (int i = 0; i < g_login_count; i++) {
-    g_string_append_printf(text, "%c %s\n", i == g_login_index ? '>' : ' ',
-                           g_logins[i].user);
-  }
-  spider_ui_set_mode(SPIDER_MODE_LOGINS);
-  spider_ui_set_panel(text->str);
-  spider_ui_reveal_panel_line(g_login_index);
-  g_string_free(text, TRUE);
-}
-
-void spider_password_fill(spider_client_t *client) {
-  spider_show_logins(client);
-}
-
 void spider_tab_goto(int number) {
   if (number <= 0) {
     return;
@@ -881,116 +394,6 @@ void spider_buffer(const char *stem) {
     }
   }
   spider_ui_flash("no tab");
-}
-
-int spider_capture_mark(void) {
-  return g_capture_mark;
-}
-
-void spider_capture_mark_key(const char *token) {
-  g_capture_mark = 0;
-  spider_quickmark_save(token);
-}
-
-static void write_quickmarks(GPtrArray *names, GPtrArray *urls) {
-  GString *out = g_string_new("");
-  for (guint i = 0; i < names->len; i++) {
-    g_string_append_printf(out, "%s %s\n", (char *)names->pdata[i],
-                           (char *)urls->pdata[i]);
-  }
-  char *path = data_file("quickmarks");
-  g_file_set_contents(path, out->str, (gssize)out->len, NULL);
-  g_free(path);
-  g_string_free(out, TRUE);
-}
-
-static int load_quickmarks(GPtrArray **names, GPtrArray **urls) {
-  *names = g_ptr_array_new_with_free_func(g_free);
-  *urls = g_ptr_array_new_with_free_func(g_free);
-  char *path = data_file("quickmarks");
-  char *text = NULL;
-  if (!g_file_get_contents(path, &text, NULL, NULL)) {
-    g_free(path);
-    return 0;
-  }
-  g_free(path);
-  char *cursor = text;
-  while (cursor && *cursor) {
-    char *line = cursor;
-    char *next = strchr(cursor, '\n');
-    if (next) {
-      *next = '\0';
-      cursor = next + 1;
-    } else {
-      cursor = NULL;
-    }
-    char *space = strchr(line, ' ');
-    if (!space || space == line) {
-      continue;
-    }
-    *space = '\0';
-    g_ptr_array_add(*names, g_strdup(line));
-    g_ptr_array_add(*urls, g_strdup(space + 1));
-  }
-  g_free(text);
-  return 1;
-}
-
-void spider_quickmark_open(const char *name) {
-  if (!name || !name[0]) {
-    spider_ui_show_prompt(SPIDER_PROMPT_QUICKMARK);
-    return;
-  }
-  GPtrArray *names = NULL;
-  GPtrArray *urls = NULL;
-  load_quickmarks(&names, &urls);
-  const char *url = NULL;
-  for (guint i = 0; i < names->len; i++) {
-    if (strcmp(names->pdata[i], name) == 0) {
-      url = urls->pdata[i];
-      break;
-    }
-  }
-  if (url) {
-    spider_open_url(spider_tab_active(), url);
-  } else {
-    spider_ui_flash("no quickmark");
-  }
-  g_ptr_array_free(names, TRUE);
-  g_ptr_array_free(urls, TRUE);
-}
-
-void spider_quickmark_save(const char *name) {
-  if (!name || !name[0]) {
-    g_capture_mark = 1;
-    spider_ui_flash("quickmark key");
-    return;
-  }
-  spider_client_t *client = spider_tab_active();
-  if (!client || !client->url || !client->url[0]) {
-    spider_ui_flash("nothing to mark");
-    return;
-  }
-  GPtrArray *names = NULL;
-  GPtrArray *urls = NULL;
-  load_quickmarks(&names, &urls);
-  int found = 0;
-  for (guint i = 0; i < names->len; i++) {
-    if (strcmp(names->pdata[i], name) == 0) {
-      g_free(urls->pdata[i]);
-      urls->pdata[i] = g_strdup(client->url);
-      found = 1;
-      break;
-    }
-  }
-  if (!found) {
-    g_ptr_array_add(names, g_strdup(name));
-    g_ptr_array_add(urls, g_strdup(client->url));
-  }
-  write_quickmarks(names, urls);
-  g_ptr_array_free(names, TRUE);
-  g_ptr_array_free(urls, TRUE);
-  spider_ui_flash("quickmark saved");
 }
 
 int spider_should_open_external(const char *url) {
@@ -1022,7 +425,7 @@ int spider_should_open_external(const char *url) {
   return 1;
 }
 
-static void open_with_system(const char *target) {
+void spider_open_with_system(const char *target) {
 #ifdef _WIN32
   wchar_t *wide = (wchar_t *)g_utf8_to_utf16(target, -1, NULL, NULL, NULL);
   if (!wide || (INT_PTR)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL) <= 32) {
@@ -1044,7 +447,7 @@ void spider_open_external(const char *url) {
   if (!url || !url[0]) {
     return;
   }
-  open_with_system(url);
+  spider_open_with_system(url);
 }
 
 void spider_apply_site(spider_client_t *client) {
@@ -1052,7 +455,7 @@ void spider_apply_site(spider_client_t *client) {
     return;
   }
   char host[512];
-  host_from_url(client->url ? client->url : "", host, sizeof(host));
+  spider_url_host(client->url ? client->url : "", host, sizeof(host));
   spider_zoom_factor(client, spider_config_zoom_for_host(host));
 }
 
@@ -1225,7 +628,7 @@ void spider_inject_content(spider_client_t *client) {
       char *path = g_build_filename(styles, name, NULL);
       char *css = NULL;
       if (g_file_get_contents(path, &css, NULL, NULL) && css) {
-        char *quoted = js_string(css);
+        char *quoted = spider_json_string(css);
         char *js = g_strdup_printf(
             "(function(){var s=document.createElement('style');s.textContent=%s;"
             "(document.head||document.documentElement).appendChild(s);})();",
@@ -1287,7 +690,6 @@ static void CEF_CALLBACK pdf_finished(cef_pdf_print_callback_t *self, const cef_
   g_free(where);
 }
 
-static char *download_directory(void);
 
 void spider_print_pdf(spider_client_t *client, const char *path) {
   cef_browser_host_t *host = host_of(client);
@@ -1299,7 +701,7 @@ void spider_print_pdf(spider_client_t *client, const char *path) {
   if (path && path[0]) {
     target = path[0] == '~' ? g_build_filename(g_get_home_dir(), path + 1, NULL) : g_strdup(path);
   } else {
-    char *dir = download_directory();
+    char *dir = spider_download_directory();
     char *name = g_strdup(client->title && client->title[0] ? client->title : "page");
     for (char *p = name; *p; p++) {
       if (*p == '/' || *p == '\\' || *p == ':' || (unsigned char)*p < 32) {
@@ -1362,7 +764,10 @@ void spider_page_message(spider_client_t *client, const char *message) {
   if (spider_hints_message(client, message) || spider_caret_message(client, message) ||
       spider_marks_message(client, message) || spider_spawn_message(client, message) ||
       spider_lua_eval_message(client, message) || spider_statusbar_message(client, message) ||
-      spider_settings_page_message(client, message)) {
+      spider_settings_page_message(client, message) ||
+      spider_tab_sleep_message(client, message) ||
+      spider_guard_click_message(client, message) ||
+      spider_page_state_message(client, message)) {
     return;
   }
   if (g_str_has_prefix(message, "spider:focus ")) {
@@ -1391,104 +796,32 @@ void spider_page_message(spider_client_t *client, const char *message) {
   }
 }
 
-static void append_file_login(const char *host, const char *user, const char *pass);
-static void remove_file_login(const char *host, const char *user);
 
-static int secret_save(const char *host, const char *user, const char *pass) {
-#ifdef _WIN32
-  return save_credential(host, user, pass);
-#else
-  GError *error = NULL;
-  char *label = g_strdup_printf("spider %s %s", host, user);
-  secret_password_store_sync(&k_secret_schema, SECRET_COLLECTION_DEFAULT, label,
-                             pass, NULL, &error, "host", host, "user", user,
-                             NULL);
-  g_free(label);
-  if (error) {
-    g_error_free(error);
-    return 0;
-  }
-  return 1;
-#endif
-}
-
-int spider_login_decide(const char *const *users, const char *const *passes, int count,
-                        const char *user, const char *pass) {
-  if (!pass || !pass[0]) {
-    return SPIDER_LOGIN_SKIP;
-  }
-  int known_user = 0;
-  for (int i = 0; i < count; i++) {
-    const char *u = users[i] ? users[i] : "";
-    const char *p = passes[i] ? passes[i] : "";
-    if (strcmp(u, user ? user : "") == 0) {
-      if (strcmp(p, pass) == 0) {
-        return SPIDER_LOGIN_SKIP;
-      }
-      known_user = 1;
-    } else if ((!user || !user[0]) && strcmp(p, pass) == 0) {
-      return SPIDER_LOGIN_SKIP;
-    }
-  }
-  return known_user ? SPIDER_LOGIN_UPDATE : SPIDER_LOGIN_NEW;
-}
-
-static char g_recent_host[512];
-static char g_recent_user[512];
-static gint64 g_recent_at = 0;
-
-void spider_login_offer(const char *host, const char *user, const char *pass) {
-  host = host ? host : "";
-  user = user ? user : "";
-  pass = pass ? pass : "";
-  gint64 now = g_get_monotonic_time();
-  if (!pass[0]) {
-    if (user[0]) {
-      snprintf(g_recent_host, sizeof(g_recent_host), "%s", host);
-      snprintf(g_recent_user, sizeof(g_recent_user), "%s", user);
-      g_recent_at = now;
-    }
-    return;
-  }
-  if (!user[0] && g_recent_at && now - g_recent_at < 10 * 60 * G_USEC_PER_SEC &&
-      strcmp(g_recent_host, host) == 0) {
-    user = g_recent_user;
-  }
-  load_logins(host);
-  const char **users = g_new0(const char *, (gsize)g_login_count + 1);
-  const char **passes = g_new0(const char *, (gsize)g_login_count + 1);
-  for (int i = 0; i < g_login_count; i++) {
-    users[i] = g_logins[i].user;
-    passes[i] = g_logins[i].pass;
-  }
-  int decision = spider_login_decide(users, passes, g_login_count, user, pass);
-  g_free(users);
-  g_free(passes);
-  free_logins();
-  if (decision == SPIDER_LOGIN_SKIP) {
-    return;
-  }
-  snprintf(g_pending_host, sizeof(g_pending_host), "%s", host);
-  snprintf(g_pending_user, sizeof(g_pending_user), "%s", user);
-  snprintf(g_pending_pass, sizeof(g_pending_pass), "%s", pass);
-  g_recent_at = 0;
-  const char *site = host[0] ? host : "this site";
-  char text[512];
-  if (decision == SPIDER_LOGIN_UPDATE) {
-    snprintf(text, sizeof(text), "update saved password for %s on %s? y/n",
-             user[0] ? user : "this login", site);
-  } else if (user[0]) {
-    snprintf(text, sizeof(text), "save login for %s on %s? y/n", user, site);
-  } else {
-    snprintf(text, sizeof(text), "save login for %s? y/n", site);
-  }
-  spider_ui_confirm("login", text);
-}
 
 void spider_confirm_result(int yes) {
   const char *kind = spider_ui()->confirm_kind;
   if (strcmp(kind, "lua") == 0) {
     spider_lua_confirm_finish(yes);
+    return;
+  }
+  if (strcmp(kind, "close-tab") == 0) {
+    spider_page_close_answer(yes);
+    return;
+  }
+  if (strcmp(kind, "quit-unsaved") == 0) {
+    spider_page_quit_answer(yes);
+    return;
+  }
+  if (strcmp(kind, "unload") == 0) {
+    spider_page_unload_answer(yes);
+    return;
+  }
+  if (strcmp(kind, "redirect") == 0) {
+    spider_guard_answer(yes);
+    return;
+  }
+  if (strcmp(kind, "import-delete") == 0) {
+    spider_import_delete_finish(yes);
     return;
   }
   if (strcmp(kind, "plugin-install") == 0) {
@@ -1509,164 +842,11 @@ void spider_confirm_result(int yes) {
     }
     return;
   }
-  if (strcmp(kind, "login") == 0 && yes) {
-    if (!secret_save(g_pending_host, g_pending_user, g_pending_pass)) {
-      remove_file_login(g_pending_host, g_pending_user);
-      append_file_login(g_pending_host, g_pending_user, g_pending_pass);
-    }
-    spider_ui_flash("saved login");
+  if (strcmp(kind, "login") == 0) {
+    spider_login_confirm(yes);
   }
 }
 
-static void remove_file_login(const char *host, const char *user) {
-  char *path = data_file("logins");
-  char *text = NULL;
-  if (!g_file_get_contents(path, &text, NULL, NULL)) {
-    g_free(path);
-    return;
-  }
-  GString *kept = g_string_new(NULL);
-  int removed = 0;
-  char **lines = g_strsplit(text, "\n", -1);
-  for (int i = 0; lines[i]; i++) {
-    if (!lines[i][0]) {
-      continue;
-    }
-    const char *pos = lines[i];
-    char *row_host = unescape_field(pos, &pos);
-    char *row_user = *pos == '\t' ? unescape_field(pos + 1, &pos) : g_strdup("");
-    if (g_ascii_strcasecmp(row_host, host) == 0 && strcmp(row_user, user) == 0) {
-      removed = 1;
-    } else {
-      g_string_append(kept, lines[i]);
-      g_string_append_c(kept, '\n');
-    }
-    g_free(row_host);
-    g_free(row_user);
-  }
-  if (removed) {
-    g_file_set_contents_full(path, kept->str, (gssize)kept->len,
-                             G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
-  }
-  g_strfreev(lines);
-  g_string_free(kept, TRUE);
-  g_free(text);
-  g_free(path);
-}
-
-static void append_file_login(const char *host, const char *user, const char *pass) {
-  char *path = data_file("logins");
-  char *host_e = escape_field(host);
-  char *user_e = escape_field(user);
-  char *pass_e = escape_field(pass);
-  char *row = g_strdup_printf("%s\t%s\t%s\n", host_e, user_e, pass_e);
-  GFile *file = g_file_new_for_path(path);
-  GFileOutputStream *stream =
-      g_file_append_to(file, G_FILE_CREATE_NONE, NULL, NULL);
-  if (!stream) {
-    stream = g_file_create(file, G_FILE_CREATE_PRIVATE, NULL, NULL);
-  }
-  if (stream) {
-    g_output_stream_write_all(G_OUTPUT_STREAM(stream), row, strlen(row), NULL, NULL,
-                              NULL);
-    g_output_stream_close(G_OUTPUT_STREAM(stream), NULL, NULL);
-    g_object_unref(stream);
-  }
-  g_object_unref(file);
-  g_free(row);
-  g_free(host_e);
-  g_free(user_e);
-  g_free(pass_e);
-  g_free(path);
-}
-
-void spider_show_logins(spider_client_t *client) {
-  char host[512];
-  host_from_url(client && client->url ? client->url : "", host, sizeof(host));
-  load_logins(host);
-  if (g_login_count == 0) {
-    spider_ui_show_prompt(SPIDER_PROMPT_LOGIN);
-    return;
-  }
-  static char last_host[512];
-  static int cycle = -1;
-  if (strcmp(last_host, host) != 0) {
-    snprintf(last_host, sizeof(last_host), "%s", host);
-    cycle = 0;
-  } else {
-    cycle = (cycle + 1) % g_login_count;
-  }
-  if (cycle < 0 || cycle >= g_login_count) {
-    cycle = 0;
-  }
-  fill_login(client, g_logins[cycle].user, g_logins[cycle].pass);
-  spider_ui_flash(g_logins[cycle].user);
-}
-
-void spider_save_login(spider_client_t *client, const char *spec) {
-  char host[512];
-  host_from_url(client && client->url ? client->url : "", host, sizeof(host));
-  if (!host[0]) {
-    spider_ui_flash("no site");
-    return;
-  }
-  while (spec && *spec == ' ') {
-    spec++;
-  }
-  if (!spec || !spec[0]) {
-    spider_ui_flash("login user password");
-    return;
-  }
-  char *copy = g_strdup(spec);
-  char *pass = strchr(copy, ' ');
-  if (!pass) {
-    g_free(copy);
-    spider_ui_flash("login user password");
-    return;
-  }
-  *pass = '\0';
-  pass++;
-  while (*pass == ' ') {
-    pass++;
-  }
-  if (!copy[0] || !pass[0]) {
-    g_free(copy);
-    spider_ui_flash("login user password");
-    return;
-  }
-  char *path = data_file("logins");
-  char *host_e = escape_field(host);
-  char *user_e = escape_field(copy);
-  char *pass_e = escape_field(pass);
-  char *line = g_strdup_printf("%s\t%s\t%s\n", host_e, user_e, pass_e);
-  GError *error = NULL;
-  GFile *file = g_file_new_for_path(path);
-  GFileOutputStream *stream = g_file_append_to(file, G_FILE_CREATE_NONE, NULL, &error);
-  if (!stream) {
-    g_clear_error(&error);
-    stream = g_file_create(file, G_FILE_CREATE_NONE, NULL, &error);
-  }
-  if (stream) {
-    g_output_stream_write_all(G_OUTPUT_STREAM(stream), line, strlen(line), NULL,
-                              NULL, NULL);
-    g_output_stream_close(G_OUTPUT_STREAM(stream), NULL, NULL);
-    g_object_unref(stream);
-  }
-  g_object_unref(file);
-  g_free(line);
-  g_free(host_e);
-  g_free(user_e);
-  g_free(pass_e);
-  g_free(path);
-  if (error) {
-    spider_ui_flash(error->message);
-    g_error_free(error);
-  } else {
-    fill_login(client, copy, pass);
-    spider_ui_flash("saved");
-  }
-  g_free(copy);
-}
 
 void spider_show_help(void) {
   if (spider_ui()->mode == SPIDER_MODE_HELP) {
@@ -1690,23 +870,7 @@ void spider_list_move(int delta) {
     return;
   }
   if (mode == SPIDER_MODE_DOWNLOADS) {
-    if (g_download_count == 0) {
-      return;
-    }
-    g_download_index = (g_download_index + delta + g_download_count) % g_download_count;
-    render_downloads();
-  } else if (mode == SPIDER_MODE_BOOKMARKS) {
-    if (g_bookmark_count == 0) {
-      return;
-    }
-    g_bookmark_index = (g_bookmark_index + delta + g_bookmark_count) % g_bookmark_count;
-    show_bookmark_panel();
-  } else if (mode == SPIDER_MODE_LOGINS) {
-    if (g_login_count == 0) {
-      return;
-    }
-    g_login_index = (g_login_index + delta + g_login_count) % g_login_count;
-    show_login_panel();
+    spider_downloads_move(delta);
   }
 }
 
@@ -1716,48 +880,9 @@ void spider_list_open(void) {
     spider_history_activate();
     return;
   }
-  spider_client_t *client = spider_tab_active();
-  if (mode == SPIDER_MODE_BOOKMARKS) {
-    if (g_bookmark_count == 0) {
-      return;
-    }
-    char *url = g_strdup(g_bookmarks[g_bookmark_index].url);
-    spider_close_overlay(client);
-    if (client) {
-      spider_open_url(client, url);
-    }
-    g_free(url);
-  } else if (mode == SPIDER_MODE_LOGINS) {
-    if (g_login_count == 0) {
-      return;
-    }
-    spider_login_t *row = &g_logins[g_login_index];
-    fill_login(client, row->user, row->pass);
-    spider_close_overlay(client);
-    spider_ui_flash("filled");
-  } else if (mode == SPIDER_MODE_DOWNLOADS) {
-    if (g_download_count == 0) {
-      return;
-    }
-    spider_download_t *item = &g_downloads[g_download_index];
-    if (item->state != 1 || !item->path || !item->path[0]) {
-      spider_ui_flash("not finished");
-      return;
-    }
-    open_with_system(item->path);
+  if (mode == SPIDER_MODE_DOWNLOADS) {
+    spider_downloads_open();
   }
-}
-
-void spider_list_cancel(void) {
-  if (spider_ui()->mode != SPIDER_MODE_DOWNLOADS || g_download_count == 0) {
-    return;
-  }
-  spider_download_t *item = &g_downloads[g_download_index];
-  if (item->state != 0 || !item->callback) {
-    spider_ui_flash("nothing to cancel");
-    return;
-  }
-  item->callback->cancel(item->callback);
 }
 
 void spider_close_overlay(spider_client_t *client) {
@@ -1810,231 +935,4 @@ void spider_reopen_tab(void) {
   spider_closed_t row = g_closed[--g_closed_count];
   spider_tab_create_at(row.url, row.index);
   g_free(row.url);
-}
-
-static char *download_directory(void) {
-  const char *configured = spider_setting_get("downloads.dir", NULL);
-  if (configured && configured[0]) {
-    char *dir = configured[0] == '~' ? g_build_filename(g_get_home_dir(), configured + 1, NULL)
-                                     : g_strdup(configured);
-    g_mkdir_with_parents(dir, 0755);
-    return dir;
-  }
-  const char *special = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
-  char *dir = special && special[0]
-                  ? g_strdup(special)
-                  : g_build_filename(g_get_home_dir(), "Downloads", NULL);
-  g_mkdir_with_parents(dir, 0755);
-  return dir;
-}
-
-static char *safe_name(const char *name) {
-  if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-    return g_strdup("download");
-  }
-  char *copy = g_strdup(name);
-  for (char *p = copy; *p; p++) {
-    if (*p == '/' || *p == '\\' || *p == '\n' || *p == '\r') {
-      *p = '_';
-    }
-  }
-  return copy;
-}
-
-static char *unique_path(const char *dir, const char *name) {
-  char *path = g_build_filename(dir, name, NULL);
-  if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
-    return path;
-  }
-  char *dot = strrchr((char *)name, '.');
-  const char *ext = "";
-  char stem[512];
-  if (dot && dot != name) {
-    size_t stem_len = (size_t)(dot - name);
-    if (stem_len >= sizeof(stem)) {
-      stem_len = sizeof(stem) - 1;
-    }
-    memcpy(stem, name, stem_len);
-    stem[stem_len] = '\0';
-    ext = dot;
-  } else {
-    snprintf(stem, sizeof(stem), "%s", name);
-  }
-  for (int i = 1; i < 100; i++) {
-    g_free(path);
-    char *numbered = g_strdup_printf("%s-%d%s", stem, i, ext);
-    path = g_build_filename(dir, numbered, NULL);
-    g_free(numbered);
-    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
-      return path;
-    }
-  }
-  return path;
-}
-
-static spider_download_t *download_by_id(uint32_t id) {
-  for (int i = 0; i < g_download_count; i++) {
-    if (g_downloads[i].id == id) {
-      return &g_downloads[i];
-    }
-  }
-  if (g_download_count == SPIDER_DOWNLOAD_MAX) {
-    return &g_downloads[SPIDER_DOWNLOAD_MAX - 1];
-  }
-  spider_download_t *item = &g_downloads[g_download_count++];
-  memset(item, 0, sizeof(*item));
-  item->id = id;
-  item->percent = -1;
-  return item;
-}
-
-int spider_download_allowed(const cef_string_t *url) {
-  (void)url;
-  return 1;
-}
-
-void spider_download_start(cef_download_item_t *item,
-                           const cef_string_t *suggested_name,
-                           cef_before_download_callback_t *callback) {
-  if (!item || !callback) {
-    return;
-  }
-  char *suggested = NULL;
-  if (suggested_name) {
-    suggested = spider_cef_to_utf8(suggested_name);
-  } else {
-    cef_string_userfree_t raw = item->get_suggested_file_name(item);
-    suggested = spider_cef_to_utf8(raw);
-    spider_userfree_free(raw);
-  }
-  char *name = safe_name(suggested);
-  g_free(suggested);
-  char *dir = download_directory();
-  char *path = unique_path(dir, name);
-  g_free(dir);
-  spider_download_t *row = download_by_id(item->get_id(item));
-  replace_owned(&row->name, name);
-  replace_owned(&row->path, path);
-  row->state = 0;
-  row->cancel_pending = 0;
-  row->finished_reported = 0;
-  row->percent = item->get_percent_complete(item);
-  {
-    cef_string_userfree_t raw_url = item->get_url ? item->get_url(item) : NULL;
-    char *url = spider_cef_to_utf8(raw_url);
-    spider_userfree_free(raw_url);
-    char *chosen = NULL;
-    int verdict = spider_lua_emit3("download_started", NULL, url, path, NULL, &chosen);
-    g_free(url);
-    if (verdict < 0 || chosen) {
-      g_download_prompt.callback = NULL;
-      callback->base.add_ref(&callback->base);
-      g_download_prompt.callback = callback;
-      g_download_prompt.id = row->id;
-      spider_download_prompt_finish(verdict < 0 ? NULL : chosen);
-      g_free(chosen);
-      g_free(name);
-      g_free(path);
-      return;
-    }
-  }
-  if (spider_setting_bool("downloads.prompt", NULL) && !g_download_prompt.callback) {
-    callback->base.add_ref(&callback->base);
-    g_download_prompt.callback = callback;
-    g_download_prompt.id = row->id;
-    spider_ui_show_prompt(SPIDER_PROMPT_DOWNLOAD);
-    spider_ui_set_entry(path);
-    g_free(name);
-    g_free(path);
-    render_downloads();
-    return;
-  }
-  cef_string_t cef_path = spider_cef_string(path);
-  callback->cont(callback, &cef_path, 0);
-  cef_string_clear(&cef_path);
-  g_free(name);
-  g_free(path);
-  render_downloads();
-}
-
-void spider_download_prompt_finish(const char *path) {
-  cef_before_download_callback_t *callback = g_download_prompt.callback;
-  if (!callback) {
-    return;
-  }
-  g_download_prompt.callback = NULL;
-  spider_download_t *row = download_by_id(g_download_prompt.id);
-  char *target = NULL;
-  if (path && path[0]) {
-    target = path[0] == '~' ? g_build_filename(g_get_home_dir(), path + 1, NULL) : g_strdup(path);
-    char *dir = g_path_get_dirname(target);
-    g_mkdir_with_parents(dir, 0755);
-    g_free(dir);
-    replace_owned(&row->path, target);
-  } else {
-    target = g_build_filename(g_get_tmp_dir(), "spider-cancelled-download", NULL);
-    row->cancel_pending = 1;
-  }
-  cef_string_t cef_path = spider_cef_string(target);
-  callback->cont(callback, &cef_path, 0);
-  cef_string_clear(&cef_path);
-  callback->base.release(&callback->base);
-  g_free(target);
-  render_downloads();
-}
-
-void spider_download_update(cef_download_item_t *item,
-                            cef_download_item_callback_t *callback) {
-  if (!item) {
-    return;
-  }
-  spider_download_t *row = download_by_id(item->get_id(item));
-  if (!row->name || !row->name[0]) {
-    cef_string_userfree_t suggested = item->get_suggested_file_name(item);
-    char *name = spider_cef_to_utf8(suggested);
-    spider_userfree_free(suggested);
-    replace_owned(&row->name, name);
-    g_free(name);
-  }
-  cef_string_userfree_t full = item->get_full_path(item);
-  if (full) {
-    char *path = spider_cef_to_utf8(full);
-    if (path && path[0]) {
-      replace_owned(&row->path, path);
-    }
-    g_free(path);
-    spider_userfree_free(full);
-  }
-  row->percent = item->get_percent_complete(item);
-  if (item->is_complete(item)) {
-    row->state = 1;
-  } else if (item->is_canceled(item)) {
-    row->state = 2;
-  } else {
-    row->state = 0;
-  }
-  if (row->cancel_pending && callback && row->state == 0) {
-    row->cancel_pending = 0;
-    callback->cancel(callback);
-    row->state = 2;
-    render_downloads();
-    return;
-  }
-  if (row->state == 1 && !row->finished_reported) {
-    row->finished_reported = 1;
-    spider_lua_emit("download_finished", NULL, row->path ? row->path : "",
-                    row->name ? row->name : "");
-  }
-  if (row->state == 0 && callback && row->callback != callback) {
-    if (row->callback) {
-      row->callback->base.release(&row->callback->base);
-    }
-    callback->base.add_ref(&callback->base);
-    row->callback = callback;
-  }
-  if (row->state != 0 && row->callback) {
-    row->callback->base.release(&row->callback->base);
-    row->callback = NULL;
-  }
-  render_downloads();
 }

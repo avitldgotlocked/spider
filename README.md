@@ -68,7 +68,7 @@ make
 sudo make install
 ```
 
-The first build downloads Chromium's engine (about 340 MB) and [LuaKit](https://sourceror.xyz/avitld/LuaKit), the Lua runtime spider's plugins and themes run on, so give it a few minutes. Uninstalling and making spider your default browser are covered on the [install page](https://spider.avitld.xyz/install/).
+The first build downloads Chromium's engine (about 175 MB) and [LuaKit](https://sourceror.xyz/avitld/LuaKit), the Lua runtime spider's plugins and themes run on, so give it a few minutes. Uninstalling and making spider your default browser are covered on the [install page](https://spider.avitld.xyz/install/).
 
 ## Getting started
 
@@ -100,7 +100,7 @@ The [guide to using spider](https://spider.avitld.xyz/usage/) covers the rest, a
 
 ## Built with
 
-- [CEF](https://bitbucket.org/chromiumembedded/cef), which brings Chromium's engine, renders the pages.
+- [CEF](https://bitbucket.org/chromiumembedded/cef), which brings Chromium's engine, renders the pages. spider uses [Magnetite's build of CEF](https://github.com/magnetite-browser/magnetite-cef), which adds the H.264 and AAC decoders that official CEF builds leave out, so sites that stream in those formats play. To build with official CEF instead, configure with `-DSPIDER_CEF=official`.
 - [LuaKit](https://sourceror.xyz/avitld/LuaKit), a small library for embedding Lua in C programs, runs spider's configuration, plugins and themes: it loads plugins with their versions and requirements, can unload one cleanly, and merges theme files.
 - [SDL2](https://www.libsdl.org/) and SDL2_ttf draw the tab bar, status bar and prompts, and [GLib](https://docs.gtk.org/glib/) drives the event loop.
 

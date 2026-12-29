@@ -99,19 +99,18 @@ static int is_local_host(const char *host) {
 }
 
 static const char k_error_style[] =
-    "html{color-scheme:dark}"
-    "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
-    "background:#0e0e10;color:#e4e4e7;font:15px/1.5 system-ui,sans-serif}"
+        "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+    "background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}"
     "main{max-width:620px;padding:32px}"
-    ".code{font:12px ui-monospace,monospace;color:#9d7cd8;letter-spacing:.04em}"
+    ".code{font:12px ui-monospace,monospace;color:var(--accent);letter-spacing:.04em}"
     "h1{font-size:26px;font-weight:600;margin:6px 0 12px}"
-    "h1 b,p b{font-weight:600;color:#fff}"
-    "p{color:#a1a1aa;margin:0 0 14px}"
-    ".url{font:13px ui-monospace,monospace;color:#d4d4d8;background:#16161a;border:1px solid #26262c;"
+    "h1 b,p b{font-weight:600;color:var(--fg)}"
+    "p{color:var(--dim);margin:0 0 14px}"
+    ".url{font:13px ui-monospace,monospace;color:var(--fg);background:var(--panel);border:1px solid var(--line);"
     "border-radius:6px;padding:8px 10px;word-break:break-all;margin:18px 0}"
-    ".keys{color:#8b8b94;font-size:13px}"
-    "kbd{font:12px ui-monospace,monospace;background:#16161a;border:1px solid #33333a;"
-    "border-bottom-width:2px;border-radius:4px;padding:1px 6px;color:#e4e4e7}";
+    ".keys{color:var(--dim);font-size:13px}"
+    "kbd{font:12px ui-monospace,monospace;background:var(--panel);border:1px solid var(--line);"
+    "border-bottom-width:2px;border-radius:4px;padding:1px 6px;color:var(--fg)}";
 
 char *spider_error_page_script(int code, const char *error_text, const char *url) {
   char *host = NULL;
@@ -127,6 +126,9 @@ char *spider_error_page_script(int code, const char *error_text, const char *url
   const error_kind_t *kind = find_kind(code);
   int certificate = code <= -200 && code > -300;
   GString *html = g_string_new("<style>");
+  char *palette = spider_page_palette_css();
+  g_string_append(html, palette);
+  g_free(palette);
   g_string_append(html, k_error_style);
   g_string_append(html, "</style><main><div class=\"code\">");
   append_escaped(html, error_text && error_text[0] ? error_text : "net::ERROR");

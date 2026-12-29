@@ -1354,10 +1354,16 @@ static int l_search_engine(lua_State *s) {
   const char *name = luaL_checkstring(s, 1);
   const char *url = luaL_optstring(s, 2, NULL);
   const char *suggest = spider_lua_opt_string(s, 3, "suggest");
-  spider_search_engine_set(name, url, url ? suggest : NULL, SPIDER_LAYER_SESSION);
-  if (spider_settings_page_recording()) {
-    spider_settings_page_record_engine(name, url, url ? suggest : NULL);
+  if (spider_settings_loading()) {
+    if (url) {
+      char *line = suggest ? g_strdup_printf("search.engine %s %s %s", name, url, suggest)
+                           : g_strdup_printf("search.engine %s %s", name, url);
+      spider_config_apply_saved_line(line);
+      g_free(line);
+    }
+    return 0;
   }
+  spider_search_engine_set(name, url, url ? suggest : NULL, SPIDER_LAYER_SESSION);
   if (url) {
     spider_plugins_track(spider_lua_owner(s), SPIDER_OWNED_ENGINE, name, 0);
   }

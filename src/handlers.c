@@ -51,6 +51,7 @@ static void client_try_free(spider_client_t *self) {
   g_free(self->load_error_text);
   g_free(self->load_error_url);
   free(self->favicon_url);
+  g_free(self->click_href);
   if (self->favicon) {
     SDL_DestroyTexture(self->favicon);
     self->favicon = NULL;
@@ -256,14 +257,11 @@ download_has_at_least_one_ref(cef_base_ref_counted_t *base) {
   return atomic_load(&g_download_handler.refs) >= 1;
 }
 
-static int CEF_CALLBACK can_download(cef_download_handler_t *self,
-                                     cef_browser_t *browser,
+static int CEF_CALLBACK can_download(cef_download_handler_t *self, cef_browser_t *browser,
                                      const cef_string_t *url,
                                      const cef_string_t *request_method) {
-  (void)self;
-  (void)browser;
-  (void)request_method;
-  return spider_download_allowed(url);
+  (void)self, (void)browser, (void)url, (void)request_method;
+  return 1;
 }
 
 static int CEF_CALLBACK
@@ -700,8 +698,13 @@ static int CEF_CALLBACK on_before_popup(
   (void)no_javascript_access;
   char *url = spider_cef_to_utf8(target_url);
   char *replacement = NULL;
-  int verdict = spider_lua_emit3("popup", spider_tab_for_browser(browser), url,
-                                 user_gesture ? "user" : "", NULL, &replacement);
+  spider_client_t *opener = spider_tab_for_browser(browser);
+  if (spider_guard_popup(opener, url, user_gesture)) {
+    g_free(url);
+    return 1;
+  }
+  int verdict = spider_lua_emit3("popup", opener, url, user_gesture ? "user" : "", NULL,
+                                 &replacement);
   if (verdict < 0) {
     spider_message(SPIDER_MSG_INFO, "popup blocked by Lua: %s", url);
     g_free(url);
@@ -1083,6 +1086,11 @@ static int CEF_CALLBACK on_cursor_change(cef_display_handler_t *self,
   return 1;
 }
 
+static cef_jsdialog_handler_t *CEF_CALLBACK get_jsdialog_handler(cef_client_t *self) {
+  (void)self;
+  return spider_jsdialog_handler();
+}
+
 spider_client_t *spider_client_create(void) {
   static int next_id = 0;
   spider_client_t *client = calloc(1, sizeof(*client));
@@ -1105,6 +1113,7 @@ spider_client_t *spider_client_create(void) {
   client->client.get_permission_handler = get_permission_handler;
   client->client.get_request_handler = get_request_handler;
   client->client.get_render_handler = get_render_handler;
+  client->client.get_jsdialog_handler = get_jsdialog_handler;
 
   init_base(&client->life.base, sizeof(cef_life_span_handler_t), life_add_ref,
             life_release, life_has_one_ref, life_has_at_least_one_ref);
@@ -1381,6 +1390,13 @@ static int CEF_CALLBACK on_before_browse(cef_request_handler_t *self,
     return 1;
   }
   spider_client_t *client = spider_tab_for_browser(browser);
+  unsigned int transition = request->get_transition_type
+                                ? (unsigned int)request->get_transition_type(request)
+                                : 0;
+  if (spider_guard_navigation(client, url, user_gesture, is_redirect, transition)) {
+    g_free(url);
+    return 1;
+  }
   int verdict = spider_lua_emit("navigate", client, url, user_gesture ? "user" : "");
   g_free(url);
   return verdict < 0 ? 1 : 0;
@@ -1468,9 +1484,13 @@ cef_app_t *spider_app_create(void) {
 }
 
 void spider_request_quit(void) {
-  if (g_quitting) {
+  if (g_quitting || spider_page_ask_quit()) {
     return;
   }
+  for (int i = 0; i < spider_tab_count(); i++) {
+    spider_tab_at(i)->force_unload = 1;
+  }
+  spider_ui_save_window();
   spider_lua_emit("quit", NULL, NULL, NULL);
   spider_lua_storage_save_all();
   spider_adblock_stop();

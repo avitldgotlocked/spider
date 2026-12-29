@@ -257,6 +257,9 @@ static int handle_token(spider_client_t *client, int mode, const char *token, in
 
 static void command_key(const cef_key_event_t *event) {
   int key = event->windows_key_code;
+  if (key == SPIDER_VK_DELETE && shift_down(event) && spider_prompt_delete_bookmark()) {
+    return;
+  }
   if (key == SPIDER_VK_ESCAPE) {
     spider_leave_mode(spider_tab_active());
     return;
@@ -345,8 +348,7 @@ static void list_key(spider_client_t *client, const cef_key_event_t *event) {
     spider_list_open();
     return;
   }
-  if ((mode == SPIDER_MODE_BOOKMARKS || mode == SPIDER_MODE_LOGINS ||
-       mode == SPIDER_MODE_HISTORY) &&
+  if (mode == SPIDER_MODE_HISTORY &&
       (key == SPIDER_VK_RETURN || (!shift_down(event) && key == 'O'))) {
     spider_list_open();
   }
@@ -398,6 +400,9 @@ int spider_handle_key(spider_client_t *client, const cef_key_event_t *event) {
         spider_ui_confirm_finish(1);
       } else if (strcmp(token, "n") == 0 || strcmp(token, "escape") == 0) {
         spider_ui_confirm_finish(0);
+      } else if ((strcmp(token, "a") == 0 || strcmp(token, "b") == 0) &&
+                 strcmp(spider_ui()->confirm_kind, "redirect") == 0) {
+        spider_ui_confirm_finish(token[0] == 'a' ? 2 : 3);
       } else if (strcmp(token, "ctrl-q") == 0) {
         spider_request_quit();
       }
@@ -438,6 +443,10 @@ int spider_handle_key(spider_client_t *client, const cef_key_event_t *event) {
       if (once(event)) {
         spider_ui_entry_paste_clipboard();
       }
+    } else if (ctrl_down(event) && !alt_down(event) && key == 'D') {
+      if (once(event)) {
+        spider_prompt_delete_bookmark();
+      }
     } else if (!alt_down(event) && !ctrl_down(event)) {
       command_key(event);
     }
@@ -449,8 +458,8 @@ int spider_handle_key(spider_client_t *client, const cef_key_event_t *event) {
     }
     return 1;
   }
-  if (mode == SPIDER_MODE_DOWNLOADS || mode == SPIDER_MODE_BOOKMARKS ||
-      mode == SPIDER_MODE_LOGINS || mode == SPIDER_MODE_HELP ||
+  if (mode == SPIDER_MODE_DOWNLOADS ||
+      mode == SPIDER_MODE_HELP ||
       mode == SPIDER_MODE_HISTORY) {
     int key = event->windows_key_code;
     int motion = key == 'J' || key == 'K' || key == SPIDER_VK_UP ||

@@ -7,7 +7,9 @@
 
 #include <sys/stat.h>
 
+#include "include/capi/cef_process_message_capi.h"
 #include "include/capi/cef_render_process_handler_capi.h"
+#include "include/capi/cef_values_capi.h"
 #include "include/capi/cef_request_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include "include/capi/cef_resource_request_handler_capi.h"
@@ -24,6 +26,8 @@
 #define TY_CSS 8
 #define TY_FRAME 16
 #define TY_DOC 32
+#define TY_POPUP 64
+#define RT_SPIDER_POPUP (-100)
 
 #define MAX_TEXT_RULES 30000
 #define MAX_OVERFLOW 400
@@ -456,6 +460,8 @@ static int type_bit(int rtype) {
     case RT_MAIN_FRAME:
     case RT_NAVIGATION_PRELOAD_MAIN_FRAME:
       return TY_DOC;
+    case RT_SPIDER_POPUP:
+      return TY_POPUP;
     default:
       return 0;
   }
@@ -518,6 +524,9 @@ int spider_url_pattern_match(const char *url, const char *pattern) {
 }
 
 static int type_ok(const rule *r, int bit) {
+  if (bit == TY_POPUP) {
+    return !r->neg && (r->types & TY_POPUP);
+  }
   if (r->types == 0) {
     return 1;
   }
@@ -784,8 +793,14 @@ static int known_type(const char *opt, rule *r, int *saw_pos, int *saw_neg) {
     bit = TY_CSS;
   } else if (strcmp(name, "subdocument") == 0) {
     bit = TY_FRAME;
-  } else if (strcmp(name, "document") == 0) {
+  } else if (strcmp(name, "document") == 0 || strcmp(name, "doc") == 0) {
     bit = TY_DOC;
+  } else if (strcmp(name, "frame") == 0) {
+    bit = TY_FRAME;
+  } else if (strcmp(name, "css") == 0) {
+    bit = TY_CSS;
+  } else if (strcmp(name, "popup") == 0) {
+    bit = TY_POPUP;
   } else {
     return 0;
   }
@@ -899,15 +914,34 @@ static int domain_has_positive(const char *domains) {
 }
 
 static void write_cosmetic(FILE *out, const char *domains, const char *selector, int exception) {
-  if (!out || !selector || !selector[0] || strlen(selector) > 300) {
+  if (!out || !selector || strlen(selector) > 600) {
     return;
   }
-  if (strchr(selector, '{') || strchr(selector, '}') || strchr(selector, '\n') ||
-      strchr(selector, '\r')) {
+  int script = 0;
+  if (g_str_has_prefix(selector, "+js(")) {
+    size_t n = strlen(selector);
+    if (n < 5 || selector[n - 1] != ')') {
+      return;
+    }
+    script = 1;
+  } else if (!selector[0] || strlen(selector) > 300) {
     return;
   }
-  if (strstr(selector, ":-abp-") || strstr(selector, ":style(") || strstr(selector, ":remove(")) {
+  if (strchr(selector, '\n') || strchr(selector, '\r')) {
     return;
+  }
+  if (!script && (strchr(selector, '{') || strchr(selector, '}'))) {
+    return;
+  }
+  if (!script &&
+      (strstr(selector, ":-abp-") || strstr(selector, ":style(") || strstr(selector, ":remove("))) {
+    return;
+  }
+  const char add = script ? '*' : '+';
+  const char sub = script ? '~' : '-';
+  char *body = script ? g_strndup(selector + 4, strlen(selector) - 5) : NULL;
+  if (script) {
+    selector = body;
   }
   char *sel = g_strdup(selector);
   for (char *p = sel; *p; p++) {
@@ -916,7 +950,8 @@ static void write_cosmetic(FILE *out, const char *domains, const char *selector,
     }
   }
   g_strstrip(sel);
-  if (!sel[0]) {
+  g_free(body);
+  if (!sel[0] && !(script && exception)) {
     g_free(sel);
     return;
   }
@@ -924,7 +959,7 @@ static void write_cosmetic(FILE *out, const char *domains, const char *selector,
   lower_inplace(copy);
   g_strstrip(copy);
   if (!copy[0]) {
-    fprintf(out, "%c\t%s\n", exception ? '-' : '+', sel);
+    fprintf(out, "%c\t%s\n", exception ? sub : add, sel);
     g_free(copy);
     g_free(sel);
     return;
@@ -941,13 +976,13 @@ static void write_cosmetic(FILE *out, const char *domains, const char *selector,
     if (cursor[0] == '~') {
       if (!positive && cursor[1]) {
         if (!wrote_generic) {
-          fprintf(out, "+\t%s\n", sel);
+          fprintf(out, "%c\t%s\n", add, sel);
           wrote_generic = 1;
         }
-        fprintf(out, "-%s\t%s\n", cursor + 1, sel);
+        fprintf(out, "%c%s\t%s\n", sub, cursor + 1, sel);
       }
     } else if (cursor[0]) {
-      fprintf(out, "%c%s\t%s\n", exception ? '-' : '+', cursor, sel);
+      fprintf(out, "%c%s\t%s\n", exception ? sub : add, cursor, sel);
     }
     if (!comma) {
       break;
@@ -997,6 +1032,75 @@ static void parse_network(engine *e, char *line) {
   }
 }
 
+static GHashTable *g_badfilters = NULL;
+
+static int cmp_strings(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static char *filter_key(const char *line, int *is_bad) {
+  *is_bad = 0;
+  const char *dollar = strrchr(line, '$');
+  if (!dollar || strchr(dollar, '/')) {
+    return g_ascii_strdown(line, -1);
+  }
+  char **opts = g_strsplit(dollar + 1, ",", -1);
+  GPtrArray *kept = g_ptr_array_new();
+  for (int i = 0; opts[i]; i++) {
+    g_strstrip(opts[i]);
+    if (strcmp(opts[i], "badfilter") == 0) {
+      *is_bad = 1;
+    } else if (opts[i][0]) {
+      g_ptr_array_add(kept, opts[i]);
+    }
+  }
+  qsort(kept->pdata, kept->len, sizeof(char *), cmp_strings);
+  GString *key = g_string_new_len(line, dollar - line);
+  for (guint i = 0; i < kept->len; i++) {
+    g_string_append_c(key, i ? ',' : '$');
+    g_string_append(key, kept->pdata[i]);
+  }
+  g_ptr_array_free(kept, TRUE);
+  g_strfreev(opts);
+  char *lower = g_ascii_strdown(key->str, -1);
+  g_string_free(key, TRUE);
+  return lower;
+}
+
+static void collect_badfilters(const char *path) {
+  char *text = NULL;
+  if (!g_file_get_contents(path, &text, NULL, NULL)) {
+    return;
+  }
+  char **lines = g_strsplit(text, "\n", -1);
+  g_free(text);
+  for (int i = 0; lines[i]; i++) {
+    if (!strstr(lines[i], "badfilter") || lines[i][0] == '!') {
+      continue;
+    }
+    g_strstrip(lines[i]);
+    int bad = 0;
+    char *key = filter_key(lines[i], &bad);
+    if (bad) {
+      g_hash_table_add(g_badfilters, key);
+    } else {
+      g_free(key);
+    }
+  }
+  g_strfreev(lines);
+}
+
+static int cancelled_by_badfilter(const char *line) {
+  if (!g_badfilters || g_hash_table_size(g_badfilters) == 0) {
+    return 0;
+  }
+  int bad = 0;
+  char *key = filter_key(line, &bad);
+  int hit = bad || g_hash_table_contains(g_badfilters, key);
+  g_free(key);
+  return hit;
+}
+
 static void parse_line(engine *e, FILE *cosmetics, char *line) {
   g_strstrip(line);
   if (!line[0] || line[0] == '!' || line[0] == '[') {
@@ -1015,7 +1119,7 @@ static void parse_line(engine *e, FILE *cosmetics, char *line) {
     write_cosmetic(cosmetics, line, selector, is_exception);
     return;
   }
-  if (strlen(line) > 2048) {
+  if (strlen(line) > 2048 || cancelled_by_badfilter(line)) {
     return;
   }
   char *lower = g_strdup(line);
@@ -1056,6 +1160,13 @@ static void compile_now(void) {
   FILE *cosmetics = fopen(tmp, "w");
   int files = 0;
   GPtrArray *lists = lists_copy();
+  g_badfilters = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  for (guint i = 0; i < lists->len; i++) {
+    list_entry_t *l = g_ptr_array_index(lists, i);
+    char *path = l->local ? g_strdup(l->local) : adblock_file(l->file);
+    collect_badfilters(path);
+    g_free(path);
+  }
   for (guint i = 0; i < lists->len; i++) {
     list_entry_t *l = g_ptr_array_index(lists, i);
     char *path = l->local ? g_strdup(l->local) : adblock_file(l->file);
@@ -1067,6 +1178,8 @@ static void compile_now(void) {
     g_free(path);
   }
   g_ptr_array_free(lists, TRUE);
+  g_hash_table_destroy(g_badfilters);
+  g_badfilters = NULL;
   if (cosmetics) {
     fclose(cosmetics);
     if (files > 0) {
@@ -1514,6 +1627,7 @@ int spider_adblock_self_test(void) {
 
 void spider_adblock_set_enabled(int on) {
   atomic_store(&g_enabled, on ? 1 : 0);
+  spider_adblock_broadcast_state();
 }
 
 void spider_adblock_toggle(void) {
@@ -1543,10 +1657,8 @@ void spider_adblock_lists_changed(void) {
 void spider_adblock_allow_changed(void) {
   char **hosts = spider_setting_host_list("adblock.allow", "true");
   GHashTable *next = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  GString *file = g_string_new("");
   for (int i = 0; hosts && hosts[i]; i++) {
     g_hash_table_add(next, g_ascii_strdown(hosts[i], -1));
-    g_string_append_printf(file, "%s\n", hosts[i]);
   }
   g_strfreev(hosts);
   g_mutex_lock(&g_allow_lock);
@@ -1556,10 +1668,15 @@ void spider_adblock_allow_changed(void) {
   if (old) {
     g_hash_table_destroy(old);
   }
-  char *path = adblock_file("allow.txt");
-  g_file_set_contents(path, file->str, (gssize)file->len, NULL);
-  g_free(path);
-  g_string_free(file, TRUE);
+  spider_adblock_broadcast_state();
+}
+
+int spider_adblock_blocks_document(const char *url, const char *from) {
+  return should_block(url, from, RT_MAIN_FRAME);
+}
+
+int spider_adblock_blocks_popup(const char *url, const char *opener) {
+  return should_block(url, opener, RT_SPIDER_POPUP);
 }
 
 int spider_adblock_host_allowed(const char *host) {
@@ -1784,8 +1901,75 @@ static render_box g_render;
 static int g_render_ready = 0;
 static GHashTable *g_cos_add = NULL;
 static GHashTable *g_cos_sub = NULL;
-static time_t g_cos_mtime = 0;
-static off_t g_cos_size = 0;
+static GHashTable *g_js_add = NULL;
+static GHashTable *g_js_sub = NULL;
+static char *g_rules_text = NULL;
+static int g_rules_stamp = 0;
+static int g_cos_stamp = 0;
+static int g_state_known = 0;
+static int g_state_enabled = 1;
+static GHashTable *g_state_allow = NULL;
+
+static const char k_scriptlets[] =
+    "var S=(function(){\n"
+    "function rx(p){var m=/^\\/(.+)\\/([gimsuy]*)$/.exec(p);if(m){try{return new RegExp(m[1],m[2]);}catch(e){return null;}}\n"
+    "return new RegExp(p.replace(/[.*+?^${}()|[\\]\\\\]/g,'\\\\$&'));}\n"
+    "function test(p,s){if(p===undefined||p===''||p==='*')return true;var neg=p.charAt(0)==='!';if(neg)p=p.slice(1);\n"
+    "var r=rx(p);var hit=r?r.test(String(s)):false;return neg?!hit:hit;}\n"
+    "function trap(root,chain,mk){if(!root)return;var i=chain.indexOf('.');if(i<0){mk(root,chain);return;}\n"
+    "var head=chain.slice(0,i),rest=chain.slice(i+1),v;try{v=root[head];}catch(e){return;}\n"
+    "if(v instanceof Object){trap(v,rest,mk);return;}\n"
+    "var d=Object.getOwnPropertyDescriptor(root,head);if(d&&d.configurable===false)return;var cur=v;\n"
+    "try{Object.defineProperty(root,head,{configurable:true,enumerable:true,get:function(){return cur;},\n"
+    "set:function(n){cur=n;if(n instanceof Object)trap(n,rest,mk);}});}catch(e){}}\n"
+    "function define(o,p,desc){var d=Object.getOwnPropertyDescriptor(o,p);if(d&&d.configurable===false)return;\n"
+    "desc.configurable=true;try{Object.defineProperty(o,p,desc);}catch(e){}}\n"
+    "function stop(){throw new ReferenceError('blocked by spider');}\n"
+    "function val(v){switch(v){case 'undefined':return [undefined];case 'false':return [false];case 'true':return [true];\n"
+    "case 'null':return [null];case \"''\":case '\"\"':case 'emptyStr':return [''];case 'noopFunc':return [function(){}];\n"
+    "case 'trueFunc':return [function(){return true;}];case 'falseFunc':return [function(){return false;}];\n"
+    "case 'emptyObj':case '{}':return [{}];case 'emptyArr':case '[]':return [[]];case 'yes':case 'no':return [v];}\n"
+    "if(/^-?\\d+(\\.\\d+)?$/.test(v)&&Math.abs(Number(v))<=32767)return [Number(v)];return null;}\n"
+    "function fakeWindow(){var w={closed:false,opener:window,close:function(){w.closed=true;},focus:function(){},\n"
+    "blur:function(){},postMessage:function(){},document:{write:function(){},close:function(){}},\n"
+    "location:{href:'',assign:function(){},replace:function(){}}};return w;}\n"
+    "function proxy(o,p,fn){var orig=o[p];if(typeof orig!=='function')return;\n"
+    "try{o[p]=new Proxy(orig,{apply:function(t,self,a){return fn(t,self,a);}});}catch(e){}}\n"
+    "var lib={\n"
+    "set:function(chain,v){var x=val(v);if(!x||!chain)return;var value=x[0];\n"
+    "trap(window,chain,function(o,p){define(o,p,{enumerable:true,get:function(){return value;},set:function(){}});});},\n"
+    "aopr:function(chain){if(!chain)return;trap(window,chain,function(o,p){define(o,p,{get:stop,set:function(){}});});},\n"
+    "aopw:function(chain){if(!chain)return;trap(window,chain,function(o,p){define(o,p,{get:function(){},set:stop});});},\n"
+    "acs:function(chain,needle){if(!chain)return;trap(window,chain,function(o,p){\n"
+    "var d=Object.getOwnPropertyDescriptor(o,p),v=o[p];\n"
+    "function check(){var s=document.currentScript;if(s&&s.tagName==='SCRIPT'&&test(needle,s.src||s.textContent))stop();}\n"
+    "define(o,p,{enumerable:true,get:function(){check();return d&&d.get?d.get.call(this):v;},\n"
+    "set:function(n){check();if(d&&d.set)d.set.call(this,n);else v=n;}});});},\n"
+    "nowoif:function(needle){proxy(window,'open',function(t,self,a){var url=String(a[0]||'');\n"
+    "if(!test(needle,url))return Reflect.apply(t,self,a);console.log('spider:scriptlet\\tnowoif\\t'+url);return fakeWindow();});},\n"
+    "aeld:function(type,needle){if(!window.EventTarget)return;proxy(EventTarget.prototype,'addEventListener',function(t,self,a){\n"
+    "if(test(type,a[0])&&test(needle,a[1]))return;return Reflect.apply(t,self,a);});},\n"
+    "nostif:function(needle,delay){timer('setTimeout',needle,delay);},\n"
+    "nosiif:function(needle,delay){timer('setInterval',needle,delay);},\n"
+    "'noeval-if':function(needle){proxy(window,'eval',function(t,self,a){if(test(needle,a[0]))return;return Reflect.apply(t,self,a);});},\n"
+    "'set-local-storage-item':function(k,v){store(window.localStorage,k,v);},\n"
+    "'set-session-storage-item':function(k,v){store(window.sessionStorage,k,v);}};\n"
+    "function timer(name,needle,delay){proxy(window,name,function(t,self,a){var ok=test(needle,a[0]);\n"
+    "if(ok&&delay!==undefined&&delay!==''){var neg=delay.charAt(0)==='!',n=Number(neg?delay.slice(1):delay);\n"
+    "ok=neg?Number(a[1])!==n:Number(a[1])===n;}if(ok)return 0;return Reflect.apply(t,self,a);});}\n"
+    "function store(st,k,v){if(!k)return;try{if(v==='$remove$'){st.removeItem(k);return;}\n"
+    "var m={'emptyObj':'{}','emptyArr':'[]','emptyStr':'','undefined':'undefined','null':'null'};\n"
+    "var s=v in m?m[v]:v;if(!/^(true|false|yes|no|on|off|accept|reject|accepted|rejected|ok|\\{\\}|\\[\\]|undefined|null|-?\\d+)?$/.test(s))return;\n"
+    "st.setItem(k,s);}catch(e){}}\n"
+    "var alias={'set-constant':'set','abort-on-property-read':'aopr','abort-on-property-write':'aopw',\n"
+    "'abort-current-script':'acs','abort-current-inline-script':'acs','acis':'acs','no-window-open-if':'nowoif',\n"
+    "'window.open-defuser':'nowoif','prevent-window-open':'nowoif','addEventListener-defuser':'aeld',\n"
+    "'prevent-addEventListener':'aeld','no-setTimeout-if':'nostif','setTimeout-defuser':'nostif',\n"
+    "'prevent-setTimeout':'nostif','no-setInterval-if':'nosiif','setInterval-defuser':'nosiif',\n"
+    "'prevent-setInterval':'nosiif','noeval':'noeval-if','prevent-eval-if':'noeval-if'};\n"
+    "return function(name,args){name=name.replace(/\\.js$/,'');name=alias[name]||name;var f=lib[name];\n"
+    "if(f){try{f.apply(null,args);}catch(e){}}};})();\n";
+
 
 static void CEF_CALLBACK render_add_ref(cef_base_ref_counted_t *base) {
   (void)base;
@@ -1811,66 +1995,12 @@ static int CEF_CALLBACK render_has_at_least_one_ref(cef_base_ref_counted_t *base
 }
 
 static int enabled_now(void) {
-  char *path = g_build_filename(g_get_user_config_dir(), "spider", "config", NULL);
-  char *text = NULL;
-  int on = 1;
-  if (g_file_get_contents(path, &text, NULL, NULL)) {
-    char *cursor = text;
-    while (cursor && *cursor) {
-      char *next = strchr(cursor, '\n');
-      if (next) {
-        *next = '\0';
-      }
-      while (*cursor == ' ') {
-        cursor++;
-      }
-      if (strncmp(cursor, "adblock ", 8) == 0) {
-        const char *value = cursor + 8;
-        while (*value == ' ') {
-          value++;
-        }
-        on = strcmp(value, "false") != 0 && strcmp(value, "0") != 0 && strcmp(value, "off") != 0;
-      }
-      cursor = next ? next + 1 : NULL;
-    }
-    g_free(text);
-  }
-  g_free(path);
-  return on;
+  return g_state_known ? g_state_enabled : 1;
 }
 
-static int render_allowed(const char *host) {
-  static time_t mtime = 0;
-  static off_t size = -1;
-  static GHashTable *hosts = NULL;
-  char *path = adblock_file("allow.txt");
-  struct stat st;
-  if (stat(path, &st) != 0) {
-    g_free(path);
-    return 0;
-  }
-  if (!hosts || st.st_mtime != mtime || st.st_size != size) {
-    if (hosts) {
-      g_hash_table_destroy(hosts);
-    }
-    hosts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    char *text = NULL;
-    if (g_file_get_contents(path, &text, NULL, NULL)) {
-      char **lines = g_strsplit(text, "\n", -1);
-      for (int i = 0; lines[i]; i++) {
-        if (lines[i][0]) {
-          g_hash_table_add(hosts, g_ascii_strdown(lines[i], -1));
-        }
-      }
-      g_strfreev(lines);
-      g_free(text);
-    }
-    mtime = st.st_mtime;
-    size = st.st_size;
-  }
-  g_free(path);
+static int state_allowed(const char *host) {
   for (const char *h = host; h && *h;) {
-    if (g_hash_table_contains(hosts, h)) {
+    if (g_hash_table_contains(g_state_allow, h)) {
       return 1;
     }
     h = strchr(h, '.');
@@ -1884,15 +2014,28 @@ static int render_allowed(const char *host) {
   return 0;
 }
 
-static void ensure_cosmetics(void) {
-  char *path = adblock_file("cosmetics.txt");
-  struct stat st;
-  if (stat(path, &st) != 0) {
-    g_free(path);
-    return;
+static void state_set(int enabled, const char *allow) {
+  g_state_known = 1;
+  g_state_enabled = enabled;
+  if (g_state_allow) {
+    g_hash_table_destroy(g_state_allow);
   }
-  if (g_cos_add && g_cos_mtime == st.st_mtime && g_cos_size == st.st_size) {
-    g_free(path);
+  g_state_allow = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  char **lines = g_strsplit(allow ? allow : "", "\n", -1);
+  for (int i = 0; lines[i]; i++) {
+    if (lines[i][0]) {
+      g_hash_table_add(g_state_allow, g_ascii_strdown(lines[i], -1));
+    }
+  }
+  g_strfreev(lines);
+}
+
+static int render_allowed(const char *host) {
+  return g_state_known && state_allowed(host);
+}
+
+static void ensure_cosmetics(void) {
+  if (!g_rules_text || (g_cos_add && g_cos_stamp == g_rules_stamp)) {
     return;
   }
   if (g_cos_add) {
@@ -1901,32 +2044,45 @@ static void ensure_cosmetics(void) {
   if (g_cos_sub) {
     g_hash_table_destroy(g_cos_sub);
   }
+  if (g_js_add) {
+    g_hash_table_destroy(g_js_add);
+  }
+  if (g_js_sub) {
+    g_hash_table_destroy(g_js_sub);
+  }
   g_cos_add = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_array);
   g_cos_sub = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  char *text = NULL;
-  if (g_file_get_contents(path, &text, NULL, NULL)) {
+  g_js_add = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_array);
+  g_js_sub = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  char *text = g_strdup(g_rules_text);
+  g_cos_stamp = g_rules_stamp;
+  if (text) {
     char *cursor = text;
     while (cursor && *cursor) {
       char *next = strchr(cursor, '\n');
       if (next) {
         *next = '\0';
       }
-      if ((cursor[0] == '+' || cursor[0] == '-') && cursor[1]) {
+      int script = cursor[0] == '*' || cursor[0] == '~';
+      int removing = cursor[0] == '-' || cursor[0] == '~';
+      if ((cursor[0] == '+' || cursor[0] == '-' || script) && cursor[1]) {
         char *tab = strchr(cursor, '\t');
-        if (tab && tab[1]) {
+        if (tab && (tab[1] || (script && removing))) {
           *tab = '\0';
           const char *domain = cursor + 1;
           if (!domain[0]) {
             domain = "*";
           }
-          if (cursor[0] == '-') {
+          GHashTable *add = script ? g_js_add : g_cos_add;
+          GHashTable *sub = script ? g_js_sub : g_cos_sub;
+          if (removing) {
             char *key = g_strdup_printf("%s\t%s", domain, tab + 1);
-            g_hash_table_insert(g_cos_sub, key, GINT_TO_POINTER(1));
+            g_hash_table_insert(sub, key, GINT_TO_POINTER(1));
           } else {
-            GPtrArray *arr = g_hash_table_lookup(g_cos_add, domain);
+            GPtrArray *arr = g_hash_table_lookup(add, domain);
             if (!arr) {
               arr = g_ptr_array_new_with_free_func(g_free);
-              g_hash_table_insert(g_cos_add, g_strdup(domain), arr);
+              g_hash_table_insert(add, g_strdup(domain), arr);
             }
             g_ptr_array_add(arr, g_strdup(tab + 1));
           }
@@ -1936,21 +2092,17 @@ static void ensure_cosmetics(void) {
     }
     g_free(text);
   }
-  g_cos_mtime = st.st_mtime;
-  g_cos_size = st.st_size;
-  g_free(path);
+
 }
 
-static int excluded(const char *doc, const char *selector) {
-  char key[512];
-  if (snprintf(key, sizeof(key), "*\t%s", selector) < (int)sizeof(key) &&
-      g_hash_table_contains(g_cos_sub, key)) {
-    return 1;
-  }
-  for (const char *h = doc; h && *h;) {
-    if (snprintf(key, sizeof(key), "%s\t%s", h, selector) < (int)sizeof(key) &&
-        g_hash_table_contains(g_cos_sub, key)) {
-      return 1;
+static GPtrArray *host_keys(const char *host) {
+  GPtrArray *keys = g_ptr_array_new_with_free_func(g_free);
+  g_ptr_array_add(keys, g_strdup("*"));
+  for (const char *h = host; h && *h;) {
+    g_ptr_array_add(keys, g_strdup(h));
+    const char *last = strrchr(h, '.');
+    if (last && last != h) {
+      g_ptr_array_add(keys, g_strdup_printf("%.*s.*", (int)(last - h), h));
     }
     const char *dot = strchr(h, '.');
     if (!dot) {
@@ -1958,7 +2110,23 @@ static int excluded(const char *doc, const char *selector) {
     }
     h = dot + 1;
   }
-  return 0;
+  return keys;
+}
+
+static int excluded_in(GHashTable *sub, const char *doc, const char *entry) {
+  GPtrArray *keys = host_keys(doc);
+  int hit = 0;
+  for (guint i = 0; i < keys->len && !hit; i++) {
+    char *key = g_strdup_printf("%s\t%s", (char *)keys->pdata[i], entry);
+    hit = g_hash_table_contains(sub, key);
+    g_free(key);
+  }
+  g_ptr_array_free(keys, TRUE);
+  return hit;
+}
+
+static int excluded(const char *doc, const char *selector) {
+  return excluded_in(g_cos_sub, doc, selector);
 }
 
 static void append_domain(GString *css, GHashTable *seen, const char *doc, const char *key) {
@@ -1983,15 +2151,11 @@ static char *css_for(const char *host) {
   }
   GString *css = g_string_new("");
   GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  append_domain(css, seen, host, "*");
-  for (const char *h = host; h && *h;) {
-    append_domain(css, seen, host, h);
-    const char *dot = strchr(h, '.');
-    if (!dot) {
-      break;
-    }
-    h = dot + 1;
+  GPtrArray *keys = host_keys(host);
+  for (guint i = 0; i < keys->len; i++) {
+    append_domain(css, seen, host, keys->pdata[i]);
   }
+  g_ptr_array_free(keys, TRUE);
   g_hash_table_destroy(seen);
   if (css->len == 0) {
     g_string_free(css, TRUE);
@@ -2017,6 +2181,83 @@ static char *js_escape(const char *text) {
     }
   }
   return g_string_free(out, FALSE);
+}
+
+static void js_string_into(GString *out, const char *text) {
+  char *escaped = js_escape(text);
+  g_string_append_c(out, '\'');
+  g_string_append(out, escaped);
+  g_string_append_c(out, '\'');
+  g_free(escaped);
+}
+
+static void scriptlet_call(GString *out, const char *body) {
+  GPtrArray *args = g_ptr_array_new_with_free_func(g_free);
+  GString *cur = g_string_new("");
+  for (const char *p = body;; p++) {
+    if (*p == '\\' && p[1] == ',') {
+      g_string_append_c(cur, ',');
+      p++;
+      continue;
+    }
+    if (*p == ',' || *p == '\0') {
+      char *arg = g_strstrip(g_strdup(cur->str));
+      size_t n = strlen(arg);
+      if (n >= 2 && (arg[0] == '\'' || arg[0] == '"') && arg[n - 1] == arg[0]) {
+        memmove(arg, arg + 1, n - 2);
+        arg[n - 2] = '\0';
+      }
+      g_ptr_array_add(args, arg);
+      g_string_truncate(cur, 0);
+      if (*p == '\0') {
+        break;
+      }
+      continue;
+    }
+    g_string_append_c(cur, *p);
+  }
+  g_string_free(cur, TRUE);
+  if (args->len > 0 && ((char *)args->pdata[0])[0]) {
+    g_string_append(out, "S(");
+    js_string_into(out, args->pdata[0]);
+    g_string_append(out, ",[");
+    for (guint i = 1; i < args->len; i++) {
+      if (i > 1) {
+        g_string_append_c(out, ',');
+      }
+      js_string_into(out, args->pdata[i]);
+    }
+    g_string_append(out, "]);\n");
+  }
+  g_ptr_array_free(args, TRUE);
+}
+
+static char *scriptlets_for(const char *host) {
+  if (!g_js_add || excluded_in(g_js_sub, host, "")) {
+    return NULL;
+  }
+  GString *calls = g_string_new("");
+  GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
+  GPtrArray *keys = host_keys(host);
+  for (guint i = 0; i < keys->len; i++) {
+    GPtrArray *arr = g_hash_table_lookup(g_js_add, keys->pdata[i]);
+    for (guint k = 0; arr && k < arr->len && calls->len < 100000; k++) {
+      const char *body = arr->pdata[k];
+      if (g_hash_table_contains(seen, body) || excluded_in(g_js_sub, host, body)) {
+        continue;
+      }
+      g_hash_table_add(seen, (gpointer)body);
+      scriptlet_call(calls, body);
+    }
+  }
+  g_ptr_array_free(keys, TRUE);
+  g_hash_table_destroy(seen);
+  if (calls->len == 0) {
+    g_string_free(calls, TRUE);
+    return NULL;
+  }
+  g_string_prepend(calls, k_scriptlets);
+  return g_string_free(calls, FALSE);
 }
 
 static void CEF_CALLBACK on_context_created(cef_render_process_handler_t *self,
@@ -2047,6 +2288,7 @@ static void CEF_CALLBACK on_context_created(cef_render_process_handler_t *self,
     return;
   }
   char *css = NULL;
+  char *scripts = NULL;
   int youtube = 0;
   if (enabled && render_allowed(host)) {
     enabled = 0;
@@ -2054,10 +2296,20 @@ static void CEF_CALLBACK on_context_created(cef_render_process_handler_t *self,
   if (enabled) {
     ensure_cosmetics();
     css = css_for(host);
+    scripts = scriptlets_for(host);
     youtube = host_suffix(host, "youtube.com") || host_suffix(host, "youtu.be") ||
               host_suffix(host, "youtube-nocookie.com");
   }
-  GString *js = g_string_new("(function(){\n");
+  GString *js = g_string_new("");
+  if (scripts) {
+    g_string_append(js, "(function(){\n");
+    g_string_append(js, scripts);
+    g_string_append(js, "})();\n");
+    g_free(scripts);
+  }
+  g_string_append(js, spider_guard_click_script());
+  g_string_append(js, spider_page_watch_script());
+  g_string_append(js, "\n(function(){\n");
   g_string_append(js, k_lock_keys);
   if (css) {
     char *escaped = js_escape(css);
@@ -2084,6 +2336,164 @@ static void CEF_CALLBACK on_context_created(cef_render_process_handler_t *self,
   g_string_free(js, TRUE);
 }
 
+static char *dict_string(cef_dictionary_value_t *dict, const char *name) {
+  cef_string_t key = spider_cef_string(name);
+  cef_string_userfree_t raw = dict->get_string ? dict->get_string(dict, &key) : NULL;
+  cef_string_clear(&key);
+  char *text = raw ? spider_cef_to_utf8(raw) : g_strdup("");
+  spider_userfree_free(raw);
+  return text;
+}
+
+static void CEF_CALLBACK on_browser_created(cef_render_process_handler_t *self,
+                                           cef_browser_t *browser,
+                                           cef_dictionary_value_t *extra_info) {
+  (void)self, (void)browser;
+  if (!extra_info) {
+    return;
+  }
+  cef_string_t key = spider_cef_string("spider.adblock");
+  int has_state = extra_info->has_key(extra_info, &key);
+  int enabled = has_state ? extra_info->get_bool(extra_info, &key) : 1;
+  cef_string_clear(&key);
+  if (!has_state) {
+    return;
+  }
+  char *allow = dict_string(extra_info, "spider.allow");
+  state_set(enabled, allow);
+  g_free(allow);
+  key = spider_cef_string("spider.stamp");
+  int stamp = extra_info->get_int(extra_info, &key);
+  cef_string_clear(&key);
+  if (stamp == g_rules_stamp && g_rules_text) {
+    return;
+  }
+  key = spider_cef_string("spider.rules");
+  cef_binary_value_t *rules = extra_info->get_binary(extra_info, &key);
+  cef_string_clear(&key);
+  if (!rules) {
+    return;
+  }
+  size_t size = rules->get_size(rules);
+  char *text = g_malloc(size + 1);
+  size_t got = rules->get_data(rules, text, size, 0);
+  text[got] = '\0';
+  rules->base.release(&rules->base);
+  g_free(g_rules_text);
+  g_rules_text = text;
+  g_rules_stamp = stamp;
+}
+
+static int CEF_CALLBACK on_process_message_received(cef_render_process_handler_t *self,
+                                                    cef_browser_t *browser, cef_frame_t *frame,
+                                                    cef_process_id_t source,
+                                                    cef_process_message_t *message) {
+  (void)self, (void)browser, (void)frame, (void)source;
+  cef_string_userfree_t raw = message->get_name(message);
+  char *name = spider_cef_to_utf8(raw);
+  spider_userfree_free(raw);
+  int mine = strcmp(name, "spider-adblock") == 0;
+  g_free(name);
+  if (!mine) {
+    return 0;
+  }
+  cef_list_value_t *args = message->get_argument_list(message);
+  if (args) {
+    cef_string_userfree_t allow_raw = args->get_string(args, 1);
+    char *allow = allow_raw ? spider_cef_to_utf8(allow_raw) : g_strdup("");
+    spider_userfree_free(allow_raw);
+    state_set(args->get_bool(args, 0), allow);
+    g_free(allow);
+    args->base.release(&args->base);
+  }
+  return 1;
+}
+
+static char *g_extra_rules = NULL;
+static size_t g_extra_rules_len = 0;
+static int g_extra_stamp = 0;
+static time_t g_extra_mtime = 0;
+static off_t g_extra_size = -1;
+
+static char *allow_list_text(void) {
+  char **hosts = spider_setting_host_list("adblock.allow", "true");
+  GString *text = g_string_new("");
+  for (int i = 0; hosts && hosts[i]; i++) {
+    g_string_append_printf(text, "%s\n", hosts[i]);
+  }
+  g_strfreev(hosts);
+  return g_string_free(text, FALSE);
+}
+
+cef_dictionary_value_t *spider_adblock_extra_info(void) {
+  char *path = adblock_file("cosmetics.txt");
+  struct stat st;
+  if (stat(path, &st) == 0 && (st.st_mtime != g_extra_mtime || st.st_size != g_extra_size)) {
+    char *text = NULL;
+    gsize len = 0;
+    if (g_file_get_contents(path, &text, &len, NULL)) {
+      g_free(g_extra_rules);
+      g_extra_rules = text;
+      g_extra_rules_len = len;
+      g_extra_mtime = st.st_mtime;
+      g_extra_size = st.st_size;
+      g_extra_stamp = (int)((st.st_mtime ^ (st.st_size << 7)) & 0x7fffffff);
+    }
+  }
+  g_free(path);
+  cef_dictionary_value_t *dict = cef_dictionary_value_create();
+  if (!dict) {
+    return NULL;
+  }
+  cef_string_t key = spider_cef_string("spider.adblock");
+  dict->set_bool(dict, &key, atomic_load(&g_enabled));
+  cef_string_clear(&key);
+  char *allow = allow_list_text();
+  key = spider_cef_string("spider.allow");
+  cef_string_t value = spider_cef_string(allow);
+  dict->set_string(dict, &key, &value);
+  cef_string_clear(&key);
+  cef_string_clear(&value);
+  g_free(allow);
+  if (g_extra_rules) {
+    key = spider_cef_string("spider.stamp");
+    dict->set_int(dict, &key, g_extra_stamp);
+    cef_string_clear(&key);
+    cef_binary_value_t *rules = cef_binary_value_create(g_extra_rules, g_extra_rules_len);
+    if (rules) {
+      key = spider_cef_string("spider.rules");
+      dict->set_binary(dict, &key, rules);
+      cef_string_clear(&key);
+    }
+  }
+  return dict;
+}
+
+void spider_adblock_broadcast_state(void) {
+  char *allow = allow_list_text();
+  for (int i = 0; i < spider_tab_count(); i++) {
+    spider_client_t *tab = spider_tab_at(i);
+    cef_frame_t *frame = tab && tab->browser ? tab->browser->get_main_frame(tab->browser) : NULL;
+    if (!frame) {
+      continue;
+    }
+    cef_string_t name = spider_cef_string("spider-adblock");
+    cef_process_message_t *msg = cef_process_message_create(&name);
+    cef_string_clear(&name);
+    if (msg) {
+      cef_list_value_t *args = msg->get_argument_list(msg);
+      args->set_bool(args, 0, atomic_load(&g_enabled));
+      cef_string_t value = spider_cef_string(allow);
+      args->set_string(args, 1, &value);
+      cef_string_clear(&value);
+      args->base.release(&args->base);
+      frame->send_process_message(frame, PID_RENDERER, msg);
+    }
+    frame->base.release(&frame->base);
+  }
+  g_free(allow);
+}
+
 cef_render_process_handler_t *spider_adblock_render_handler(void) {
   if (!g_render_ready) {
     g_render_ready = 1;
@@ -2091,6 +2501,8 @@ cef_render_process_handler_t *spider_adblock_render_handler(void) {
     init_base(&g_render.handler.base, sizeof(cef_render_process_handler_t), render_add_ref,
               render_release, render_has_one_ref, render_has_at_least_one_ref);
     g_render.handler.on_context_created = on_context_created;
+    g_render.handler.on_browser_created = on_browser_created;
+    g_render.handler.on_process_message_received = on_process_message_received;
   }
   atomic_fetch_add(&g_render.refs, 1);
   return &g_render.handler;

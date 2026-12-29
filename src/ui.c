@@ -116,27 +116,49 @@ void spider_ui_layout(int width, int height, int panel_open, spider_layout_t *ou
   out->height = height;
   const char *position = spider_setting_get("tabs.position", NULL);
   int bottom = position && strcmp(position, "bottom") == 0;
+  int left = position && strcmp(position, "left") == 0;
+  int right = position && strcmp(position, "right") == 0;
   int hidden = position && strcmp(position, "hidden") == 0;
   const char *show = spider_setting_get("tabs.show", NULL);
   if (show && strcmp(show, "multiple") == 0 && spider_tab_count() < 2) {
     hidden = 1;
   }
-  out->tab_h = hidden ? 0 : scaled(spider_setting_int("tabs.height", NULL));
   out->progress_h = scaled(SPIDER_PROGRESS_H);
   out->status_h = scaled(spider_setting_int("statusbar.height", NULL));
   out->status_y = height - out->status_h;
+  out->page_x = 0;
+  out->page_w = width;
+  out->tab_x = 0;
+  out->tab_w = width;
   int chrome;
   int bottom_edge;
-  if (bottom) {
-    out->tab_y = out->status_y - out->tab_h;
+  if ((left || right) && !hidden) {
+    out->vertical = 1;
+    out->tab_w = scaled(spider_setting_int("tabs.width", NULL));
+    if (out->tab_w > width / 2) {
+      out->tab_w = width / 2;
+    }
+    out->tab_y = 0;
+    out->tab_h = out->status_y > 0 ? out->status_y : 0;
+    out->tab_x = left ? 0 : width - out->tab_w;
+    out->page_x = left ? out->tab_w : 0;
+    out->page_w = width - out->tab_w;
     out->progress_y = 0;
     chrome = out->progress_h;
-    bottom_edge = out->tab_y;
-  } else {
-    out->tab_y = 0;
-    out->progress_y = out->tab_h;
-    chrome = out->tab_h + out->progress_h;
     bottom_edge = out->status_y;
+  } else {
+    out->tab_h = hidden ? 0 : scaled(spider_setting_int("tabs.height", NULL));
+    if (bottom) {
+      out->tab_y = out->status_y - out->tab_h;
+      out->progress_y = 0;
+      chrome = out->progress_h;
+      bottom_edge = out->tab_y;
+    } else {
+      out->tab_y = 0;
+      out->progress_y = out->tab_h;
+      chrome = out->tab_h + out->progress_h;
+      bottom_edge = out->status_y;
+    }
   }
   out->panel_h = panel_open ? scaled(SPIDER_PANEL_H) : 0;
   if (out->panel_h > bottom_edge - chrome) {
@@ -150,6 +172,9 @@ void spider_ui_layout(int width, int height, int panel_open, spider_layout_t *ou
   out->page_h = out->panel_y - chrome;
   if (out->page_h < 1) {
     out->page_h = 1;
+  }
+  if (out->page_w < 1) {
+    out->page_w = 1;
   }
 }
 
@@ -232,13 +257,13 @@ void spider_ui_page_rect(int *x, int *y, int *w, int *h) {
   spider_layout_t layout;
   current_layout(&layout);
   if (x) {
-    *x = 0;
+    *x = layout.page_x;
   }
   if (y) {
     *y = layout.page_y;
   }
   if (w) {
-    *w = layout.width;
+    *w = layout.page_w;
   }
   if (h) {
     *h = layout.page_h;
@@ -606,27 +631,74 @@ static int tab_width(int count, int window_w) {
   return width;
 }
 
-static void update_tab_scroll(int window_w) {
+static int tab_row_h(void) {
+  int h = scaled(spider_setting_int("tabs.height", NULL));
+  return h > 0 ? h : scaled(23);
+}
+
+static int tab_size(const spider_layout_t *layout, int count) {
+  return layout->vertical ? tab_row_h() : tab_width(count, layout->tab_w);
+}
+
+static void update_tab_scroll(const spider_layout_t *layout) {
   int count = spider_tab_count();
-  int width = tab_width(count, window_w);
-  int total = count * width;
-  if (total <= window_w) {
+  int size = tab_size(layout, count);
+  int view = layout->vertical ? layout->tab_h : layout->tab_w;
+  int total = count * size;
+  if (total <= view) {
     g_tab_scroll = 0;
     return;
   }
-  int active = spider_tab_index(spider_tab_active());
-  int left = active * width;
-  if (left < g_tab_scroll) {
-    g_tab_scroll = left;
-  } else if (left + width > g_tab_scroll + window_w) {
-    g_tab_scroll = left + width - window_w;
+  static int followed = -1;
+  spider_client_t *active = spider_tab_active();
+  int start = spider_tab_index(active) * size;
+  int follow = active && active->id != followed;
+  followed = active ? active->id : -1;
+  if (follow && start < g_tab_scroll) {
+    g_tab_scroll = start;
+  } else if (follow && start + size > g_tab_scroll + view) {
+    g_tab_scroll = start + size - view;
   }
-  if (g_tab_scroll > total - window_w) {
-    g_tab_scroll = total - window_w;
+  if (g_tab_scroll > total - view) {
+    g_tab_scroll = total - view;
   }
   if (g_tab_scroll < 0) {
     g_tab_scroll = 0;
   }
+}
+
+static SDL_Rect tab_rect(const spider_layout_t *layout, int index, int size) {
+  SDL_Rect r;
+  if (layout->vertical) {
+    r.x = layout->tab_x;
+    r.y = layout->tab_y + index * size - g_tab_scroll;
+    r.w = layout->tab_w;
+    r.h = size;
+  } else {
+    r.x = layout->tab_x + index * size - g_tab_scroll;
+    r.y = layout->tab_y;
+    r.w = size;
+    r.h = layout->tab_h;
+  }
+  return r;
+}
+
+static int in_tab_strip(const spider_layout_t *layout, int x, int y) {
+  return layout->tab_h > 0 && x >= layout->tab_x && x < layout->tab_x + layout->tab_w &&
+         y >= layout->tab_y && y < layout->tab_y + layout->tab_h;
+}
+
+int spider_ui_tab_at(int x, int y) {
+  spider_layout_t layout;
+  spider_ui_layout(g_ui.width, g_ui.height, g_ui.panel_open, &layout);
+  int count = spider_tab_count();
+  if (count <= 0 || !in_tab_strip(&layout, x, y)) {
+    return -1;
+  }
+  int size = tab_size(&layout, count);
+  int pos = layout.vertical ? y - layout.tab_y : x - layout.tab_x;
+  int index = (pos + g_tab_scroll) / size;
+  return index >= 0 && index < count ? index : -1;
 }
 
 int spider_ui_tab_at_x(int x, int window_w) {
@@ -792,6 +864,11 @@ char *spider_tab_title_format(const char *fmt, spider_client_t *tab, int index,
         g_string_append(out, "[m] ");
       }
       p += 6;
+    } else if (g_str_has_prefix(p, "{sleep}")) {
+      if (tab && tab->asleep) {
+        g_string_append(out, "z ");
+      }
+      p += 7;
     } else if (g_str_has_prefix(p, "{private}")) {
       if (tab && tab->is_private) {
         g_string_append(out, "[p] ");
@@ -876,7 +953,8 @@ void spider_ui_refresh(void) {
         mode_text = "quickmark";
       } else if (g_ui.prompt == SPIDER_PROMPT_DOWNLOAD) {
         mode_text = "save to";
-      } else if (g_ui.prompt == SPIDER_PROMPT_PICK || g_ui.prompt == SPIDER_PROMPT_LUA) {
+      } else if (g_ui.prompt == SPIDER_PROMPT_PICK || g_ui.prompt == SPIDER_PROMPT_LUA ||
+                 g_ui.prompt == SPIDER_PROMPT_LOGIN_PICK) {
         mode_text = g_prompt_label;
       } else {
         mode_text = "open";
@@ -887,12 +965,6 @@ void spider_ui_refresh(void) {
       break;
     case SPIDER_MODE_DOWNLOADS:
       mode_text = "downloads";
-      break;
-    case SPIDER_MODE_BOOKMARKS:
-      mode_text = "bookmarks";
-      break;
-    case SPIDER_MODE_LOGINS:
-      mode_text = "logins";
       break;
     case SPIDER_MODE_HELP:
       mode_text = "help";
@@ -965,10 +1037,6 @@ const char *spider_mode_name(spider_mode_t mode) {
     return "hints";
   case SPIDER_MODE_DOWNLOADS:
     return "downloads";
-  case SPIDER_MODE_BOOKMARKS:
-    return "bookmarks";
-  case SPIDER_MODE_LOGINS:
-    return "logins";
   case SPIDER_MODE_HELP:
     return "help";
   case SPIDER_MODE_HISTORY:
@@ -1035,6 +1103,10 @@ void spider_ui_theme_changed(const char *name) {
   spider_ui_refresh();
 }
 
+static int g_answering = 0;
+static void answer_confirm(int yes);
+static void schedule_next_confirm(void);
+
 void spider_ui_set_mode(spider_mode_t mode) {
   spider_mode_t previous = g_ui.mode;
   char *previous_name = g_strdup(spider_mode_name(previous));
@@ -1045,8 +1117,8 @@ void spider_ui_set_mode(spider_mode_t mode) {
     g_ui.hint[0] = '\0';
   }
   g_ui.mode = mode;
-  int overlay = mode == SPIDER_MODE_DOWNLOADS || mode == SPIDER_MODE_BOOKMARKS ||
-                mode == SPIDER_MODE_LOGINS || mode == SPIDER_MODE_HELP ||
+  int overlay = mode == SPIDER_MODE_DOWNLOADS ||
+                mode == SPIDER_MODE_HELP ||
                 mode == SPIDER_MODE_HISTORY || mode == SPIDER_MODE_LUA_PANEL;
   if (!overlay && mode != SPIDER_MODE_COMMAND) {
     spider_ui_hide_panel();
@@ -1065,6 +1137,12 @@ void spider_ui_set_mode(spider_mode_t mode) {
   }
   if (previous == SPIDER_MODE_LUA_PANEL && mode != SPIDER_MODE_LUA_PANEL) {
     spider_lua_panel_closed();
+  }
+  if (previous == SPIDER_MODE_CONFIRM && mode != SPIDER_MODE_CONFIRM && !g_answering &&
+      g_ui.confirm_kind[0]) {
+    answer_confirm(0);
+  } else if (mode == SPIDER_MODE_NORMAL && !g_answering) {
+    schedule_next_confirm();
   }
   spider_ui_refresh();
   const char *now = spider_mode_name(mode);
@@ -1177,6 +1255,8 @@ static const char *prompt_name(spider_prompt_t prompt) {
     return "pick";
   case SPIDER_PROMPT_LUA:
     return "prompt";
+  case SPIDER_PROMPT_LOGIN_PICK:
+    return "login-pick";
   }
   return "prompt";
 }
@@ -1186,6 +1266,8 @@ static void cancel_owned_prompt(spider_prompt_t prompt) {
     spider_download_prompt_finish(NULL);
   } else if (prompt == SPIDER_PROMPT_PICK || prompt == SPIDER_PROMPT_LUA) {
     spider_lua_prompt_finish(prompt, NULL);
+  } else if (prompt == SPIDER_PROMPT_LOGIN_PICK) {
+    spider_login_pick_finish(NULL);
   }
 }
 
@@ -1193,7 +1275,8 @@ void spider_ui_show_prompt_labeled(spider_prompt_t prompt, const char *label) {
   snprintf(g_prompt_label, sizeof(g_prompt_label), "%s", label ? label : "");
   spider_ui_show_prompt(prompt);
   snprintf(g_placeholder, sizeof(g_placeholder), "%s",
-           prompt == SPIDER_PROMPT_PICK ? "type to filter" : "");
+           prompt == SPIDER_PROMPT_PICK || prompt == SPIDER_PROMPT_LOGIN_PICK ? "type to filter"
+                                                                               : "");
 }
 
 void spider_ui_show_prompt(spider_prompt_t prompt) {
@@ -1212,7 +1295,8 @@ void spider_ui_show_prompt(spider_prompt_t prompt) {
   } else if (prompt == SPIDER_PROMPT_COMMAND) {
     snprintf(g_placeholder, sizeof(g_placeholder), "%s", "command");
   } else if (prompt == SPIDER_PROMPT_BOOKMARK) {
-    snprintf(g_placeholder, sizeof(g_placeholder), "%s", "bookmark");
+    snprintf(g_placeholder, sizeof(g_placeholder), "%s",
+             "bookmark (Shift+Delete or Ctrl+D removes the highlighted one)");
   } else if (prompt == SPIDER_PROMPT_QUICKMARK) {
     snprintf(g_placeholder, sizeof(g_placeholder), "%s", "quickmark");
   } else {
@@ -1223,12 +1307,12 @@ void spider_ui_show_prompt(spider_prompt_t prompt) {
 }
 
 void spider_ui_submit_command(void) {
-  const char *selected = spider_prompt_selected();
+  const char *selected = g_ui.prompt == SPIDER_PROMPT_COMMAND ? NULL : spider_prompt_selected();
   char *text = g_strdup(selected && selected[0] ? selected : g_ui.entry);
   spider_prompt_t prompt = g_ui.prompt;
   spider_client_t *client = spider_tab_active();
   char *pick_value = NULL;
-  if (prompt == SPIDER_PROMPT_PICK) {
+  if (prompt == SPIDER_PROMPT_PICK || prompt == SPIDER_PROMPT_LOGIN_PICK) {
     const char *first = spider_prompt_match(0);
     pick_value = g_strdup(selected && selected[0] ? selected : first);
   }
@@ -1236,13 +1320,15 @@ void spider_ui_submit_command(void) {
   spider_ui_set_mode(SPIDER_MODE_NORMAL);
   g_submitting = 0;
   if (prompt != SPIDER_PROMPT_PICK && prompt != SPIDER_PROMPT_LUA &&
-      prompt != SPIDER_PROMPT_DOWNLOAD &&
+      prompt != SPIDER_PROMPT_DOWNLOAD && prompt != SPIDER_PROMPT_LOGIN_PICK &&
       spider_lua_emit("prompt_submitted", client, prompt_name(prompt), text) < 0) {
     g_free(text);
     return;
   }
   if (prompt == SPIDER_PROMPT_PICK) {
     spider_lua_prompt_finish(prompt, pick_value);
+  } else if (prompt == SPIDER_PROMPT_LOGIN_PICK) {
+    spider_login_pick_finish(pick_value);
   } else if (prompt == SPIDER_PROMPT_LUA) {
     spider_lua_prompt_finish(prompt, g_ui.entry);
   } else if (prompt == SPIDER_PROMPT_DOWNLOAD) {
@@ -1469,15 +1555,79 @@ void spider_ui_entry_delete(void) {
   spider_ui_entry_backspace();
 }
 
-void spider_ui_confirm(const char *kind, const char *text) {
+typedef struct {
+  char *kind;
+  char *text;
+} queued_confirm_t;
+
+static GQueue g_confirm_queue = G_QUEUE_INIT;
+
+static void show_confirm(const char *kind, const char *text) {
   snprintf(g_ui.confirm_kind, sizeof(g_ui.confirm_kind), "%s", kind ? kind : "");
   snprintf(g_ui.confirm_text, sizeof(g_ui.confirm_text), "%s", text ? text : "");
   spider_ui_set_mode(SPIDER_MODE_CONFIRM);
 }
 
-void spider_ui_confirm_finish(int yes) {
-  spider_ui_set_mode(SPIDER_MODE_NORMAL);
+static guint g_next_confirm = 0;
+
+static gboolean next_confirm(gpointer data) {
+  (void)data;
+  g_next_confirm = 0;
+  if (g_ui.mode != SPIDER_MODE_NORMAL || g_queue_is_empty(&g_confirm_queue)) {
+    return G_SOURCE_REMOVE;
+  }
+  queued_confirm_t *q = g_queue_pop_head(&g_confirm_queue);
+  show_confirm(q->kind, q->text);
+  g_free(q->kind);
+  g_free(q->text);
+  g_free(q);
+  return G_SOURCE_REMOVE;
+}
+
+static void schedule_next_confirm(void) {
+  if (!g_next_confirm && !g_queue_is_empty(&g_confirm_queue)) {
+    g_next_confirm = g_idle_add(next_confirm, NULL);
+  }
+}
+
+static void queue_confirm(const char *kind, const char *text, int first) {
+  queued_confirm_t *q = g_new0(queued_confirm_t, 1);
+  q->kind = g_strdup(kind ? kind : "");
+  q->text = g_strdup(text ? text : "");
+  if (first) {
+    g_queue_push_head(&g_confirm_queue, q);
+  } else {
+    g_queue_push_tail(&g_confirm_queue, q);
+  }
+}
+
+void spider_ui_confirm(const char *kind, const char *text) {
+  if (g_answering) {
+    queue_confirm(kind, text, 0);
+    return;
+  }
+  if (g_ui.mode == SPIDER_MODE_CONFIRM && g_ui.confirm_kind[0]) {
+    queue_confirm(g_ui.confirm_kind, g_ui.confirm_text, 1);
+    g_answering = 1;
+    show_confirm(kind, text);
+    g_answering = 0;
+    return;
+  }
+  show_confirm(kind, text);
+}
+
+static void answer_confirm(int yes) {
+  g_answering = 1;
   spider_confirm_result(yes);
+  g_answering = 0;
+  g_ui.confirm_kind[0] = '\0';
+  schedule_next_confirm();
+}
+
+void spider_ui_confirm_finish(int yes) {
+  g_answering = 1;
+  spider_ui_set_mode(SPIDER_MODE_NORMAL);
+  answer_confirm(yes);
 }
 
 int spider_ui_perm_open(void) {
@@ -1799,68 +1949,121 @@ static void fill_rgba(int x, int y, int w, int h, uint32_t c) {
 
 static void draw_text_rgba(int x, int y, int max_w, const char *text, uint32_t c);
 
+static int optional_color(const char *name, uint32_t *out) {
+  const char *v = spider_setting_get(name, NULL);
+  return v && v[0] && spider_parse_color(v, out);
+}
+
+static void paint_selected_indicator(const spider_layout_t *layout, SDL_Rect r) {
+  const char *where = spider_setting_get("tabs.selected-indicator", NULL);
+  if (!where || strcmp(where, "none") == 0) {
+    return;
+  }
+  int t = scaled(2);
+  int side = strcmp(where, "side") == 0;
+  int top = strcmp(where, "top") == 0;
+  if (layout->vertical && side) {
+    int x = layout->page_x > layout->tab_x ? r.x + r.w - t : r.x;
+    theme_fill(x, r.y, t, r.h, "colors.tabs.selected.indicator");
+    return;
+  }
+  if (side) {
+    top = layout->tab_y > layout->page_y;
+  }
+  theme_fill(r.x, top ? r.y : r.y + r.h - t, r.w, t, "colors.tabs.selected.indicator");
+}
+
 static void paint_tabs(const spider_layout_t *layout) {
-  if (layout->tab_h <= 0) {
+  if (layout->tab_h <= 0 || layout->tab_w <= 0) {
     return;
   }
   use_font(FONT_TABS);
-  theme_fill(0, layout->tab_y, layout->width, layout->tab_h, "colors.tabs.bg");
+  SDL_Rect strip = {layout->tab_x, layout->tab_y, layout->tab_w, layout->tab_h};
+  theme_fill(strip.x, strip.y, strip.w, strip.h, "colors.tabs.bg");
   int count = spider_tab_count();
-  if (count == 0) {
-    return;
+  if (count > 0) {
+    update_tab_scroll(layout);
+    int size = tab_size(layout, count);
+    int pad = scaled(spider_setting_int("tabs.padding", NULL));
+    const char *indicator = spider_setting_get("tabs.indicator", NULL);
+    int bar = indicator && strcmp(indicator, "bar") == 0;
+    int favicons = spider_setting_bool("tabs.favicons", NULL);
+    uint32_t separator = 0;
+    int separators = optional_color("colors.tabs.separator", &separator);
+    uint32_t pinned_bg = 0;
+    uint32_t pinned_fg = 0;
+    int has_pinned_bg = optional_color("colors.tabs.pinned.bg", &pinned_bg);
+    int has_pinned_fg = optional_color("colors.tabs.pinned.fg", &pinned_fg);
+    spider_client_t *active = spider_tab_active();
+    SDL_RenderSetClipRect(g_ui.renderer, &strip);
+    for (int i = 0; i < count; i++) {
+      spider_client_t *tab = spider_tab_at(i);
+      SDL_Rect r = tab_rect(layout, i, size);
+      if (r.x + r.w <= strip.x || r.x >= strip.x + strip.w || r.y + r.h <= strip.y ||
+          r.y >= strip.y + strip.h) {
+        continue;
+      }
+      int selected = tab == active;
+      int hover = i == g_ui.hover_tab;
+      if (selected) {
+        theme_fill(r.x, r.y, r.w, r.h, "colors.tabs.selected.bg");
+      } else if (hover) {
+        theme_fill(r.x, r.y, r.w, r.h, "colors.tabs.hover.bg");
+      } else if (tab && tab->has_tab_bg) {
+        fill_rgba(r.x, r.y, r.w, r.h, tab->tab_bg);
+      } else if (tab && tab->pinned && has_pinned_bg) {
+        fill_rgba(r.x, r.y, r.w, r.h, pinned_bg);
+      } else if (tab && tab->is_private) {
+        theme_fill(r.x, r.y, r.w, r.h, "colors.tabs.private.bg");
+      }
+      if (selected && tab && tab->is_private) {
+        theme_fill(r.x, r.y + r.h - 2, r.w, 2, "colors.tabs.private.bg");
+      }
+      if (bar && tab && tab->loading) {
+        theme_fill(r.x, r.y + r.h - scaled(2), r.w, scaled(2), "colors.tabs.indicator.loading");
+      }
+      if (selected) {
+        paint_selected_indicator(layout, r);
+      }
+      if (separators && i < count - 1) {
+        if (layout->vertical) {
+          fill_rgba(r.x, r.y + r.h - 1, r.w, 1, separator);
+        } else {
+          fill_rgba(r.x + r.w - 1, r.y, 1, r.h, separator);
+        }
+      }
+      const char *label = tab_label(tab);
+      int ty = text_y(r.y, r.h);
+      int text_x = r.x + pad;
+      if (favicons && tab && tab->favicon) {
+        int icon = r.h - scaled(8);
+        if (icon > scaled(16)) {
+          icon = scaled(16);
+        }
+        if (icon > 4) {
+          SDL_Rect dest = {r.x + pad, r.y + (r.h - icon) / 2, icon, icon};
+          SDL_RenderCopy(g_ui.renderer, tab->favicon, NULL, &dest);
+          text_x += icon + scaled(5);
+        }
+      }
+      int text_w = r.x + r.w - pad - text_x;
+      if (selected) {
+        draw_text_fit(text_x, ty, text_w, label, "colors.tabs.selected.fg");
+      } else if (tab && tab->has_tab_fg) {
+        draw_text_rgba(text_x, ty, text_w, label, tab->tab_fg);
+      } else if (tab && tab->asleep) {
+        draw_text_fit(text_x, ty, text_w, label, "colors.tabs.sleeping.fg");
+      } else if (tab && tab->pinned && has_pinned_fg) {
+        draw_text_rgba(text_x, ty, text_w, label, pinned_fg);
+      } else {
+        draw_text_fit(text_x, ty, text_w, label, "colors.tabs.fg");
+      }
+    }
+    SDL_RenderSetClipRect(g_ui.renderer, NULL);
   }
-  update_tab_scroll(layout->width);
-  int width = tab_width(count, layout->width);
-  int pad = scaled(spider_setting_int("tabs.padding", NULL));
-  const char *indicator = spider_setting_get("tabs.indicator", NULL);
-  int bar = indicator && strcmp(indicator, "bar") == 0;
-  int favicons = spider_setting_bool("tabs.favicons", NULL);
-  spider_client_t *active = spider_tab_active();
-  for (int i = 0; i < count; i++) {
-    spider_client_t *tab = spider_tab_at(i);
-    int x = i * width - g_tab_scroll;
-    if (x + width <= 0 || x >= layout->width) {
-      continue;
-    }
-    int selected = tab == active;
-    int hover = i == g_ui.hover_tab;
-    if (selected) {
-      theme_fill(x, layout->tab_y, width, layout->tab_h, "colors.tabs.selected.bg");
-    } else if (hover) {
-      theme_fill(x, layout->tab_y, width, layout->tab_h, "colors.tabs.hover.bg");
-    } else if (tab && tab->has_tab_bg) {
-      fill_rgba(x, layout->tab_y, width, layout->tab_h, tab->tab_bg);
-    } else if (tab && tab->is_private) {
-      theme_fill(x, layout->tab_y, width, layout->tab_h, "colors.tabs.private.bg");
-    }
-    if (selected && tab && tab->is_private) {
-      theme_fill(x, layout->tab_y + layout->tab_h - 2, width, 2, "colors.tabs.private.bg");
-    }
-    if (bar && tab && tab->loading) {
-      theme_fill(x, layout->tab_y + layout->tab_h - scaled(2), width, scaled(2),
-                 "colors.tabs.indicator.loading");
-    }
-    const char *label = tab_label(tab);
-    int ty = text_y(layout->tab_y, layout->tab_h);
-    int text_x = x + pad;
-    if (favicons && tab && tab->favicon) {
-      int icon = layout->tab_h - scaled(8);
-      if (icon > scaled(16)) {
-        icon = scaled(16);
-      }
-      if (icon > 4) {
-        SDL_Rect dest = {x + pad, layout->tab_y + (layout->tab_h - icon) / 2, icon, icon};
-        SDL_RenderCopy(g_ui.renderer, tab->favicon, NULL, &dest);
-        text_x += icon + scaled(5);
-      }
-    }
-    int text_w = x + width - pad - text_x;
-    if (!selected && tab && tab->has_tab_fg) {
-      draw_text_rgba(text_x, ty, text_w, label, tab->tab_fg);
-    } else {
-      draw_text_fit(text_x, ty, text_w, label,
-                    selected ? "colors.tabs.selected.fg" : "colors.tabs.fg");
-    }
+  if (layout->vertical) {
+    int x = layout->page_x > layout->tab_x ? layout->tab_x + layout->tab_w - 1 : layout->tab_x;
+    theme_fill(x, layout->tab_y, 1, layout->tab_h, "colors.tabs.border");
   }
 }
 
@@ -1869,15 +2072,17 @@ static void paint_panel(const spider_layout_t *layout) {
     return;
   }
   use_font(FONT_PANEL);
-  theme_fill(0, layout->panel_y, layout->width, layout->panel_h, "colors.panel.bg");
+  int px = layout->page_x;
+  int pw = layout->page_w;
+  theme_fill(px, layout->panel_y, pw, layout->panel_h, "colors.panel.bg");
   theme_draw_color("colors.panel.border");
-  SDL_RenderDrawLine(g_ui.renderer, 0, layout->panel_y, layout->width, layout->panel_y);
+  SDL_RenderDrawLine(g_ui.renderer, px, layout->panel_y, px + pw, layout->panel_y);
   if (!g_ui.panel) {
     return;
   }
   int row = panel_row_h();
   int inner = panel_inner_h(layout);
-  SDL_Rect clip = {0, layout->panel_y + panel_pad(), layout->width, inner};
+  SDL_Rect clip = {px, layout->panel_y + panel_pad(), pw, inner};
   SDL_RenderSetClipRect(g_ui.renderer, &clip);
   int y = clip.y - g_ui.panel_scroll * row;
   char *copy = g_strdup(g_ui.panel);
@@ -1893,10 +2098,10 @@ static void paint_panel(const spider_layout_t *layout) {
     }
     if (y >= clip.y && y + row <= clip.y + clip.h) {
       if (line[0] == '>' && line[1] == ' ') {
-        theme_fill(0, y, layout->width, row, "colors.panel.selected.bg");
-        draw_text(panel_pad() + 4, y, line, "colors.panel.selected.fg");
+        theme_fill(px, y, pw, row, "colors.panel.selected.bg");
+        draw_text(px + panel_pad() + 4, y, line, "colors.panel.selected.fg");
       } else {
-        draw_text(panel_pad() + 4, y, line, "colors.panel.fg");
+        draw_text(px + panel_pad() + 4, y, line, "colors.panel.fg");
       }
     }
     y += row;
@@ -1906,10 +2111,11 @@ static void paint_panel(const spider_layout_t *layout) {
 }
 
 static void paint_progress(const spider_layout_t *layout) {
-  theme_fill(0, layout->progress_y, layout->width, layout->progress_h, "colors.progress.bg");
+  theme_fill(layout->page_x, layout->progress_y, layout->page_w, layout->progress_h,
+             "colors.progress.bg");
   if (g_ui.progress > 0 && g_ui.progress < 1) {
-    int width = (int)(layout->width * g_ui.progress);
-    theme_fill(0, layout->progress_y, width, layout->progress_h, "colors.progress");
+    int width = (int)(layout->page_w * g_ui.progress);
+    theme_fill(layout->page_x, layout->progress_y, width, layout->progress_h, "colors.progress");
   }
 }
 
@@ -1985,6 +2191,10 @@ static void paint_segment(const spider_segment_t *seg, const char *text, int x, 
 static void paint_status(const spider_layout_t *layout) {
   use_font(FONT_STATUS);
   fill_status_bg(0, layout->status_y, layout->width, layout->status_h);
+  uint32_t border = 0;
+  if (optional_color("colors.statusbar.border", &border)) {
+    fill_rgba(0, layout->status_y, layout->width, 1, border);
+  }
   int ty = text_y(layout->status_y, layout->status_h);
   int pad = scaled(spider_setting_int("statusbar.padding", NULL));
   int gap = scaled(10);
@@ -2092,7 +2302,7 @@ static GArray *g_menu_rects = NULL;
 void spider_ui_menu_show(int dip_x, int dip_y) {
   spider_layout_t layout;
   current_layout(&layout);
-  g_menu_x = scaled(dip_x);
+  g_menu_x = layout.page_x + scaled(dip_x);
   g_menu_y = layout.page_y + scaled(dip_y);
   g_menu_pressed = -1;
   if (g_menu_rects) {
@@ -2210,18 +2420,19 @@ static void paint(void) {
     int tex_w = 0;
     int tex_h = 0;
     SDL_QueryTexture(active->page, NULL, NULL, &tex_w, &tex_h);
-    int draw_w = tex_w < layout.width ? tex_w : layout.width;
+    int draw_w = tex_w < layout.page_w ? tex_w : layout.page_w;
     int draw_h = tex_h < layout.page_h ? tex_h : layout.page_h;
     SDL_Rect src = {0, 0, draw_w, draw_h};
-    SDL_Rect dest = {0, layout.page_y, draw_w, draw_h};
+    SDL_Rect dest = {layout.page_x, layout.page_y, draw_w, draw_h};
     SDL_RenderCopy(g_ui.renderer, active->page, &src, &dest);
     if (active->popup_visible && active->popup) {
-      SDL_Rect pop = {scaled(active->popup_x), layout.page_y + scaled(active->popup_y),
-                      active->popup_w, active->popup_h};
+      SDL_Rect pop = {layout.page_x + scaled(active->popup_x),
+                      layout.page_y + scaled(active->popup_y), active->popup_w,
+                      active->popup_h};
       SDL_RenderCopy(g_ui.renderer, active->popup, NULL, &pop);
     }
   } else {
-    theme_fill(0, layout.page_y, layout.width, layout.page_h, "colors.page.bg");
+    theme_fill(layout.page_x, layout.page_y, layout.page_w, layout.page_h, "colors.page.bg");
   }
   paint_panel(&layout);
   paint_status(&layout);
@@ -2266,6 +2477,11 @@ static void handle_key(const SDL_KeyboardEvent *key) {
   }
 }
 
+static int in_page(const spider_layout_t *layout, int x, int y) {
+  return x >= layout->page_x && x < layout->page_x + layout->page_w && y >= layout->page_y &&
+         y < layout->page_y + layout->page_h;
+}
+
 static void handle_mouse_motion(int x, int y) {
   spider_layout_t layout;
   current_layout(&layout);
@@ -2277,8 +2493,8 @@ static void handle_mouse_motion(int x, int y) {
     return;
   }
   g_ui.hover_tab = -1;
-  if (y >= layout.tab_y && y < layout.tab_y + layout.tab_h) {
-    g_ui.hover_tab = spider_ui_tab_at_x(x, layout.width);
+  if (in_tab_strip(&layout, x, y)) {
+    g_ui.hover_tab = spider_ui_tab_at(x, y);
     if (g_page_inside) {
       send_mouse_move(spider_tab_active(), 0, 0, 1);
       g_page_inside = 0;
@@ -2288,13 +2504,13 @@ static void handle_mouse_motion(int x, int y) {
   if (g_perm_open) {
     return;
   }
-  if (y >= layout.page_y && y < layout.page_y + layout.page_h) {
+  if (in_page(&layout, x, y)) {
     g_page_inside = 1;
-    send_mouse_move(spider_tab_active(), x, y - layout.page_y, 0);
+    send_mouse_move(spider_tab_active(), x - layout.page_x, y - layout.page_y, 0);
     return;
   }
   if (g_page_inside) {
-    send_mouse_move(spider_tab_active(), x, y - layout.page_y, 1);
+    send_mouse_move(spider_tab_active(), x - layout.page_x, y - layout.page_y, 1);
     g_page_inside = 0;
   }
 }
@@ -2320,14 +2536,14 @@ static void handle_mouse_down(int x, int y, int button) {
     }
     return;
   }
-  if (y >= layout.tab_y && y < layout.tab_y + layout.tab_h) {
-    int index = spider_ui_tab_at_x(x, layout.width);
+  if (in_tab_strip(&layout, x, y)) {
+    int index = spider_ui_tab_at(x, y);
     if (index >= 0) {
       spider_tab_select(index);
     }
     return;
   }
-  if (y >= layout.page_y && y < layout.page_y + layout.page_h) {
+  if (in_page(&layout, x, y)) {
     uint32_t now = SDL_GetTicks();
     if (button == SDL_BUTTON_LEFT && now - g_last_click_at < 400 &&
         abs(x - g_last_click_x) < 6 && abs(y - g_last_click_y) < 6) {
@@ -2345,7 +2561,8 @@ static void handle_mouse_down(int x, int y, int button) {
     } else if (button == SDL_BUTTON_RIGHT) {
       g_mouse_mod |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
     }
-    send_mouse_click(spider_tab_active(), x, y - layout.page_y, button, 0, g_click_count);
+    send_mouse_click(spider_tab_active(), x - layout.page_x, y - layout.page_y, button, 0,
+                     g_click_count);
   }
 }
 
@@ -2367,8 +2584,8 @@ static void handle_mouse_up(int x, int y, int button) {
   } else if (button == SDL_BUTTON_RIGHT) {
     g_mouse_mod &= ~EVENTFLAG_RIGHT_MOUSE_BUTTON;
   }
-  if (y >= layout.page_y && y < layout.page_y + layout.page_h) {
-    send_mouse_click(spider_tab_active(), x, y - layout.page_y, button, 1, 1);
+  if (in_page(&layout, x, y)) {
+    send_mouse_click(spider_tab_active(), x - layout.page_x, y - layout.page_y, button, 1, 1);
   }
 }
 
@@ -2385,6 +2602,18 @@ static void handle_wheel(int x, int y, int dx, int dy) {
   if (spider_menu_is_open()) {
     spider_menu_close();
   }
+  if (in_tab_strip(&layout, x, y) && layout.vertical) {
+    int count = spider_tab_count();
+    int total = count * tab_row_h();
+    g_tab_scroll -= dy * tab_row_h();
+    if (g_tab_scroll > total - layout.tab_h) {
+      g_tab_scroll = total - layout.tab_h;
+    }
+    if (g_tab_scroll < 0) {
+      g_tab_scroll = 0;
+    }
+    return;
+  }
   if (g_ui.panel_open && y >= layout.panel_y && y < layout.panel_y + layout.panel_h) {
     spider_ui_panel_scroll(dy > 0 ? -1 : 1);
     return;
@@ -2398,7 +2627,7 @@ static void handle_wheel(int x, int y, int dx, int dy) {
     return;
   }
   cef_mouse_event_t event = {0};
-  event.x = (int)(x / spider_ui_scale());
+  event.x = (int)((x - layout.page_x) / spider_ui_scale());
   event.y = (int)((y - layout.page_y) / spider_ui_scale());
   event.modifiers = mouse_mods();
   host->send_mouse_wheel_event(host, &event, dx * 80, dy * 80);
@@ -2415,6 +2644,8 @@ static void perf_note_input(const SDL_Event *event) {
   }
 }
 
+static void note_normal_size(void);
+
 static void handle_event(const SDL_Event *event) {
   perf_note_input(event);
   switch (event->type) {
@@ -2425,10 +2656,14 @@ static void handle_event(const SDL_Event *event) {
       if (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
         g_ui.width = event->window.data1;
         g_ui.height = event->window.data2;
+        note_normal_size();
         int count = spider_tab_count();
         for (int i = 0; i < count; i++) {
           spider_resize_browser(spider_tab_at(i));
         }
+      } else if (event->window.event == SDL_WINDOWEVENT_MAXIMIZED ||
+                 event->window.event == SDL_WINDOWEVENT_RESTORED) {
+        note_normal_size();
       } else if (event->window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
         rescale();
       } else if (event->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
@@ -2480,6 +2715,63 @@ static void handle_event(const SDL_Event *event) {
   }
 }
 
+static int g_normal_w = 0;
+static int g_normal_h = 0;
+static int g_window_saved = 0;
+static int g_last_maximized = 0;
+
+static int window_maximized(void) {
+  return g_ui.window && (SDL_GetWindowFlags(g_ui.window) & SDL_WINDOW_MAXIMIZED);
+}
+
+static void note_normal_size(void) {
+  if (!g_ui.window || (SDL_GetWindowFlags(g_ui.window) & SDL_WINDOW_MINIMIZED)) {
+    return;
+  }
+  g_last_maximized = window_maximized();
+  if (!g_last_maximized && !(SDL_GetWindowFlags(g_ui.window) & SDL_WINDOW_FULLSCREEN)) {
+    SDL_GetWindowSize(g_ui.window, &g_normal_w, &g_normal_h);
+  }
+}
+
+static int load_window_state(int *w, int *h) {
+  char *path = spider_state_path("window");
+  char *text = NULL;
+  int maximized = 0;
+  if (g_file_get_contents(path, &text, NULL, NULL)) {
+    int sw = 0;
+    int sh = 0;
+    if (sscanf(text, "%d %d %d", &sw, &sh, &maximized) >= 2 && sw >= 200 && sh >= 150) {
+      SDL_Rect usable;
+      if (SDL_GetDisplayUsableBounds(0, &usable) == 0) {
+        sw = sw > usable.w ? usable.w : sw;
+        sh = sh > usable.h ? usable.h : sh;
+      }
+      *w = sw;
+      *h = sh;
+    }
+  }
+  g_free(text);
+  g_free(path);
+  return maximized == 1;
+}
+
+static void save_window_state(void) {
+  if (!g_ui.window || g_window_saved) {
+    return;
+  }
+  g_window_saved = 1;
+  note_normal_size();
+  if (g_normal_w <= 0 || g_normal_h <= 0) {
+    return;
+  }
+  char *path = spider_state_path("window");
+  char *text = g_strdup_printf("%d %d %d\n", g_normal_w, g_normal_h, g_last_maximized);
+  g_file_set_contents(path, text, -1, NULL);
+  g_free(text);
+  g_free(path);
+}
+
 void spider_ui_create(void) {
   memset(&g_ui, 0, sizeof(g_ui));
   g_ui.hover_tab = -1;
@@ -2495,15 +2787,23 @@ void spider_ui_create(void) {
     fprintf(stderr, "spider: TTF_Init: %s\n", TTF_GetError());
   }
   SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
+  int maximized = load_window_state(&g_ui.width, &g_ui.height);
+  g_last_maximized = maximized;
+  g_normal_w = g_ui.width;
+  g_normal_h = g_ui.height;
   g_ui.window = SDL_CreateWindow("spider", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                  g_ui.width, g_ui.height,
                                  SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN |
-                                     SDL_WINDOW_ALLOW_HIGHDPI);
+                                     SDL_WINDOW_ALLOW_HIGHDPI |
+                                     (maximized ? SDL_WINDOW_MAXIMIZED : 0));
   if (!g_ui.window) {
     fprintf(stderr, "spider: SDL_CreateWindow: %s\n", SDL_GetError());
     return;
   }
   SDL_SetWindowOpacity(g_ui.window, 1.0f);
+  if (maximized) {
+    SDL_MaximizeWindow(g_ui.window);
+  }
   const char *driver = spider_setting_get("ui.renderer", NULL);
   if (driver && driver[0] && strcmp(driver, "auto") != 0 && !spider_gpu_requested()) {
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, driver);
@@ -2596,6 +2896,11 @@ void spider_ui_run(void) {
 #endif
 }
 
+void spider_ui_save_window(void) {
+  save_window_state();
+}
+
 void spider_ui_quit(void) {
+  save_window_state();
   g_ui.running = 0;
 }

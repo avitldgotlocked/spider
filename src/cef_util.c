@@ -209,3 +209,18 @@ void spider_normalize_url(const char *text, char *out, size_t out_len) {
   }
   snprintf(out, out_len, "%s://%s", local ? "http" : "https", trimmed);
 }
+
+int spider_url_host(const char *url, char *out, size_t len) {
+  if (!out || len == 0) {
+    return 0;
+  }
+  out[0] = '\0';
+  GUri *uri = url && url[0] ? g_uri_parse(url, G_URI_FLAGS_PARSE_RELAXED, NULL) : NULL;
+  if (uri && g_uri_get_host(uri)) {
+    snprintf(out, len, "%s", g_uri_get_host(uri));
+  }
+  if (uri) {
+    g_uri_unref(uri);
+  }
+  return out[0] != '\0';
+}

@@ -261,6 +261,36 @@ static void cmd_stop(spider_client_t *c, const char *arg, int count, void *data)
   spider_leave_mode(c);
 }
 
+static void cmd_update(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)arg, (void)count, (void)data;
+  spider_update_command(c);
+}
+
+static void cmd_tab_sleep(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)data;
+  int index = count > 0 ? count - 1 : -1;
+  if (index < 0 && arg && arg[0]) {
+    index = atoi(arg) - 1;
+  }
+  int asked = spider_tabs_sleep_now(index);
+  spider_ui_flash(asked ? "putting tabs to sleep" : "no tab can sleep now");
+}
+
+static void cmd_import_bookmarks(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)count, (void)data;
+  spider_import_bookmarks(arg);
+}
+
+static void cmd_import_logins(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)count, (void)data;
+  spider_import_logins(arg);
+}
+
+static void cmd_bookmark_delete(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)count, (void)data;
+  spider_bookmark_delete(c, arg);
+}
+
 static void cmd_bookmark_add(spider_client_t *c, const char *arg, int count, void *data) {
   (void)arg, (void)count, (void)data;
   spider_bookmark_add(c);
@@ -1020,9 +1050,35 @@ static void config_edit_done(GPid pid, gint status, gpointer data) {
   spider_config_source();
 }
 
+static void startpage_edit_done(GPid pid, gint status, gpointer data) {
+  (void)status, (void)data;
+  g_spawn_close_pid(pid);
+  spider_ui_flash("start page saved: new tabs use it");
+}
+
+static void cmd_startpage_edit(spider_client_t *c, const char *arg, int count, void *data) {
+  (void)c, (void)arg, (void)count, (void)data;
+  char *path = spider_startpage_template_path();
+  if (!path) {
+    char *dir = g_build_filename(g_get_user_config_dir(), "spider", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    path = g_build_filename(dir, "startpage.html", NULL);
+    g_free(dir);
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
+      g_file_set_contents(path, spider_startpage_starter(), -1, NULL);
+    }
+  }
+  GPid pid = spider_editor_spawn(path);
+  if (pid) {
+    g_child_watch_add(pid, startpage_edit_done, NULL);
+  }
+  g_free(path);
+}
+
 static void cmd_config_edit(spider_client_t *c, const char *arg, int count, void *data) {
   (void)c, (void)count, (void)data;
-  const char *name = strcmp(arg, "config") == 0 ? "config" : "init.lua";
+  const char *name =
+      strcmp(arg, "config") == 0 || strcmp(arg, "settings") == 0 ? "settings.lua" : "init.lua";
   char *dir = g_build_filename(g_get_user_config_dir(), "spider", NULL);
   g_mkdir_with_parents(dir, 0700);
   char *path = g_build_filename(dir, name, NULL);
@@ -1084,6 +1140,23 @@ static void register_builtins(void) {
   add("stop", cmd_stop, "Stop loading and leave the current mode.", 0, NULL);
   add("bookmark", cmd_bookmark_add, "Bookmark this page.", 0, NULL);
   add("bookmark-add", cmd_bookmark_add, "Bookmark this page.", 0, NULL);
+  add("update", cmd_update,
+      "Check for a newer spider release now; if there is one, open its download page.", 0,
+      NULL);
+  add("tab-sleep", cmd_tab_sleep,
+      "tab-sleep [N]: put background tab N (or every background tab) to sleep now. Tabs "
+      "playing audio or video, pinned and private tabs stay awake.",
+      0, NULL);
+  add("import-bookmarks", cmd_import_bookmarks,
+      "import-bookmarks [firefox|chrome|chromium|FILE]: add bookmarks from another browser, or "
+      "from an exported HTML or JSON file. With no argument, from every browser found.",
+      0, NULL);
+  add("import-logins", cmd_import_logins,
+      "import-logins FILE.csv: save the logins from a Firefox or Chrome password export.", 0, NULL);
+  add("bookmark-delete", cmd_bookmark_delete,
+      "bookmark-delete [URL]: remove this page (or URL) from bookmarks. In the bookmarks list, d "
+      "deletes the highlighted one.",
+      0, NULL);
   add("downloads", cmd_downloads, "Show downloads.", 0, NULL);
   add("help", cmd_help, "Show key bindings.", 0, NULL);
   add("insert", cmd_insert, "Insert mode.", 0, NULL);
@@ -1154,7 +1227,11 @@ static void register_builtins(void) {
   add("print", cmd_print, "Save the page as PDF [PATH].", 0, NULL);
   add("pdf-save", cmd_print, "Save the page as PDF [PATH].", 0, NULL);
   add("spawn", cmd_spawn, "spawn [-u] [-o] COMMAND: run a program or userscript.", 0, NULL);
-  add("config-edit", cmd_config_edit, "Edit init.lua (or: config-edit config).", 0, NULL);
+  add("startpage-edit", cmd_startpage_edit,
+      "Edit your own start page (an HTML template); creates one from the built-in layout first.",
+      0, NULL);
+  add("config-edit", cmd_config_edit,
+      "Edit init.lua, your own Lua (config-edit settings: the settings spider saves).", 0, NULL);
   add("quickmark", cmd_quickmark, "Open a quickmark.", 0, NULL);
   add("quickmark-save", cmd_quickmark_save, "Save a quickmark.", 0, NULL);
   add("adblock", cmd_adblock, "Toggle adblock.", 0, NULL);
@@ -1302,10 +1379,22 @@ void spider_run_command_count(spider_client_t *client, const char *line, int cou
   if (!line[0]) {
     return;
   }
+  static const char *const k_keep_text[] = {"bind", "unbind", "set", "hint-spawn", NULL};
+  size_t name_len = strcspn(line, " ");
+  int keep = 0;
+  for (int i = 0; k_keep_text[i]; i++) {
+    if (strlen(k_keep_text[i]) == name_len && strncmp(line, k_keep_text[i], name_len) == 0) {
+      keep = 1;
+    }
+  }
   char expanded[8192];
-  spider_expand_template(line, client && client->url ? client->url : "",
-                         client && client->title ? client->title : "", expanded,
-                         sizeof(expanded));
+  if (keep) {
+    snprintf(expanded, sizeof(expanded), "%s", line);
+  } else {
+    spider_expand_template(line, client && client->url ? client->url : "",
+                           client && client->title ? client->title : "", expanded,
+                           sizeof(expanded));
+  }
   char *copy = g_strdup(expanded);
   char *arg = strchr(copy, ' ');
   if (arg) {

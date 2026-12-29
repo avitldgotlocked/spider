@@ -1,6 +1,7 @@
 #include "spider.h"
 
 #include <ctype.h>
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,10 @@ static setting_t k_table[] = {
      "Suggestion URL for plain-text searches (empty: automatic for DuckDuckGo and Google)."},
     {"search.default", ST_STRING, "", NULL, 0, NULL,
      "Search engine (keyword) for plain text; empty uses search.url."},
+    {"start.page", ST_STRING, "", NULL, 0, NULL,
+     "Your own start page: an HTML file whose {{search}}, {{bookmarks}}, {{recent}}... spider "
+     "fills in. Empty: startpage.html in the config folder if it exists, else the built-in page. "
+     ":startpage-edit creates one to start from."},
     {"start.sections", ST_STRING, "search bookmarks frequent recent quickmarks keys", NULL, 0,
      NULL,
      "What the start page shows, in order: search bookmarks frequent recent quickmarks keys."},
@@ -117,12 +122,43 @@ static setting_t k_table[] = {
     {"tabs.min-width", ST_INT, "80", "20|2000", 0, changed_ui,
      "Narrowest a tab gets; more tabs scroll."},
     {"tabs.padding", ST_INT, "8", "0|40", 0, changed_ui, "Space around tab titles."},
-    {"tabs.position", ST_ENUM, "top", "top|bottom|hidden", 0, changed_ui, "Where the tab bar is."},
+    {"tabs.position", ST_ENUM, "top", "top|bottom|left|right|hidden", 0, changed_ui,
+     "Where the tabs are: a bar at the top or bottom, or a column on the left or right."},
+    {"tabs.width", ST_INT, "200", "60|1000", 0, changed_ui,
+     "Width of the tab column when tabs.position is left or right."},
+    {"tabs.selected-indicator", ST_ENUM, "none", "none|top|bottom|side", 0, changed_ui,
+     "Draw a line in colors.tabs.selected.indicator on the selected tab (side: the edge "
+     "next to the page)."},
+    {"tabs.sleep", ST_BOOL, "false", NULL, PH, NULL,
+     "Put tabs you haven't looked at for tabs.sleep-after minutes to sleep to save memory. "
+     "They reload when you switch to them. Tabs playing audio or video, pinned tabs and "
+     "private tabs stay awake. Per site: :set tabs.sleep example.com false."},
+    {"tabs.sleep-after", ST_INT, "30", "1|10080", 0, NULL,
+     "Minutes a background tab waits before it goes to sleep (with tabs.sleep on)."},
+    {"redirects", ST_ENUM, "ask", "ask|block|allow", PH, NULL,
+     "When a site tries to send you to another site, or open one in a new tab, without you "
+     "clicking a link to it: ask in the status bar, block it silently, or allow it. Per site: "
+     ":set redirects example.com block."},
+    {"updates.check", ST_BOOL, "true", NULL, 0, NULL,
+     "Check once a day whether a newer spider release is out, and say so in the status bar."},
     {"tabs.show", ST_ENUM, "always", "always|multiple", 0, changed_ui,
      "multiple: hide the tab bar with a single tab."},
     {"tabs.title-format", ST_STRING, "{pin}{mute}{title}", NULL, 0, changed_ui,
      "Tab label: {index} {title} {host} {pin} {mute} {private}."},
     {"colors.tabs.indicator.loading", ST_COLOR, "#ffd700", NULL, 0, changed_ui, NULL},
+    {"colors.tabs.selected.indicator", ST_COLOR, "#ffd700", NULL, 0, changed_ui, NULL},
+    {"colors.tabs.separator", ST_COLOR, "", NULL, 0, changed_ui, NULL},
+    {"colors.tabs.border", ST_COLOR, "#333333", NULL, 0, changed_ui, NULL},
+    {"colors.tabs.pinned.bg", ST_COLOR, "", NULL, 0, changed_ui, NULL},
+    {"colors.tabs.pinned.fg", ST_COLOR, "", NULL, 0, changed_ui, NULL},
+    {"colors.tabs.sleeping.fg", ST_COLOR, "#888888", NULL, 0, changed_ui, NULL},
+    {"colors.statusbar.border", ST_COLOR, "", NULL, 0, changed_ui, NULL},
+    {"colors.pages.bg", ST_COLOR, "#0e0e10", NULL, 0, NULL, NULL},
+    {"colors.pages.surface", ST_COLOR, "#16161a", NULL, 0, NULL, NULL},
+    {"colors.pages.border", ST_COLOR, "#26262c", NULL, 0, NULL, NULL},
+    {"colors.pages.fg", ST_COLOR, "#e4e4e7", NULL, 0, NULL, NULL},
+    {"colors.pages.dim", ST_COLOR, "#8b8b94", NULL, 0, NULL, NULL},
+    {"colors.pages.accent", ST_COLOR, "#9d7cd8", NULL, 0, NULL, NULL},
     {"colors.hints.bg", ST_COLOR, "#000000", NULL, 0, changed_ui, NULL},
     {"colors.hints.border", ST_COLOR, "#555555", NULL, 0, changed_ui, NULL},
     {"colors.hints.fg", ST_COLOR, "#ffffff", NULL, 0, changed_ui, NULL},
@@ -167,6 +203,10 @@ static setting_t k_table[] = {
 static GPtrArray *g_extra = NULL;
 static GHashTable *g_orphans = NULL;
 static int g_parsing_file = 0;
+static int g_loading_saved = 0;
+static int g_saved_ready = 0;
+static int g_save_pending = 0;
+static int g_migrate = 0;
 
 static GHashTable *g_index = NULL;
 static GHashTable *g_keywords = NULL;
@@ -381,6 +421,9 @@ static char *canonical(const setting_t *s, const char *value) {
   }
   case ST_COLOR: {
     uint32_t rgba = 0;
+    if (!value[0] || strcmp(value, "none") == 0) {
+      return g_strdup("");
+    }
     if (!spider_parse_color(value, &rgba)) {
       snprintf(g_error, sizeof(g_error), "%s: expected #rgb, #rrggbb or #rrggbbaa", s->name);
       return NULL;
@@ -789,11 +832,14 @@ int spider_config_apply_line(const char *line, spider_layer_t layer) {
       ok = 1;
     } else if (!s) {
       snprintf(g_error, sizeof(g_error), "unknown setting: %s", name);
+    } else if (strcmp(rest, "\"\"") == 0 || strcmp(rest, "''") == 0) {
+      ok = spider_setting_set(s->name, NULL, NULL, layer);
     } else if (!rest[0]) {
       snprintf(g_error, sizeof(g_error), "%s needs a value", s->name);
     } else if ((s->flags & SPIDER_SETTING_PER_HOST) && strchr(rest, ' ')) {
       char *host = next_token(&rest);
-      ok = spider_setting_set(s->name, host, rest, layer);
+      int clear = strcmp(rest, "\"\"") == 0 || strcmp(rest, "''") == 0;
+      ok = spider_setting_set(s->name, host, clear ? NULL : rest, layer);
     } else {
       ok = spider_setting_set(s->name, NULL, rest, layer);
     }
@@ -803,11 +849,48 @@ int spider_config_apply_line(const char *line, spider_layer_t layer) {
 }
 
 static char *config_path(void) {
+  return g_build_filename(g_get_user_config_dir(), "spider", "config", NULL);
+}
+
+char *spider_settings_file_path(void) {
   char *dir = g_build_filename(g_get_user_config_dir(), "spider", NULL);
   g_mkdir_with_parents(dir, 0700);
-  char *path = g_build_filename(dir, "config", NULL);
+  char *path = g_build_filename(dir, "settings.lua", NULL);
   g_free(dir);
   return path;
+}
+
+static void lua_str(GString *out, const char *text) {
+  g_string_append_c(out, '"');
+  for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; p++) {
+    if (*p == '"' || *p == '\\') {
+      g_string_append_c(out, '\\');
+      g_string_append_c(out, (char)*p);
+    } else if (*p == '\n') {
+      g_string_append(out, "\\n");
+    } else if (*p < 32 || *p == 127) {
+      g_string_append_printf(out, "\\%03u", *p);
+    } else {
+      g_string_append_c(out, (char)*p);
+    }
+  }
+  g_string_append_c(out, '"');
+}
+
+static void lua_value(GString *out, const setting_t *s, const char *value) {
+  int raw = 0;
+  if (s->type == ST_BOOL) {
+    raw = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
+  } else if (s->type == ST_INT || s->type == ST_DOUBLE) {
+    char *end = NULL;
+    g_ascii_strtod(value, &end);
+    raw = value[0] && end && !*end;
+  }
+  if (raw) {
+    g_string_append(out, value);
+  } else {
+    lua_str(out, value);
+  }
 }
 
 static int compare_strings(gconstpointer a, gconstpointer b) {
@@ -986,12 +1069,141 @@ char *spider_settings_dump(int saved_only) {
   return g_string_free(text, FALSE);
 }
 
+static char *settings_lua_text(void) {
+  ensure_index();
+  GString *out = g_string_new(
+      "-- spider's saved settings. spider writes this file: :set, the settings page (:settings),\n"
+      "-- :bind -s and your answers to its questions (like always blocking a site's redirects)\n"
+      "-- all end up here. Your own Lua belongs in init.lua, which runs after this file.\n"
+      "-- To edit this file by hand, close spider first or run :config-source afterwards,\n"
+      "-- because spider rewrites it whenever a setting changes.\n\n");
+  for (int i = 0; i < setting_count(); i++) {
+    const setting_t *s = setting_at(i);
+    if (s->base.saved) {
+      g_string_append(out, "spider.set(");
+      lua_str(out, s->name);
+      g_string_append(out, ", ");
+      lua_value(out, s, s->base.saved);
+      g_string_append(out, ")\n");
+    }
+    if (!s->hosts) {
+      continue;
+    }
+    GPtrArray *hosts = g_ptr_array_new();
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    g_hash_table_iter_init(&iter, s->hosts);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+      if (((layered_t *)value)->saved) {
+        g_ptr_array_add(hosts, key);
+      }
+    }
+    g_ptr_array_sort(hosts, compare_strings);
+    for (guint k = 0; k < hosts->len; k++) {
+      const char *host = g_ptr_array_index(hosts, k);
+      layered_t *l = g_hash_table_lookup(s->hosts, host);
+      g_string_append(out, "spider.set(");
+      lua_str(out, s->name);
+      g_string_append(out, ", ");
+      lua_value(out, s, l->saved);
+      g_string_append(out, ", { host = ");
+      lua_str(out, host);
+      g_string_append(out, " })\n");
+    }
+    g_ptr_array_free(hosts, TRUE);
+  }
+  char *dump = spider_settings_dump(1);
+  char **lines = g_strsplit(dump, "\n", -1);
+  g_free(dump);
+  int first = 1;
+  for (int i = 0; lines[i]; i++) {
+    if (!lines[i][0]) {
+      continue;
+    }
+    char name[256];
+    snprintf(name, sizeof(name), "%s", lines[i]);
+    char *space = strchr(name, ' ');
+    if (space) {
+      *space = '\0';
+    }
+    if (find(name)) {
+      continue;
+    }
+    if (first) {
+      g_string_append(out, "\n");
+      first = 0;
+    }
+    g_string_append(out, "spider.config_line(");
+    lua_str(out, lines[i]);
+    g_string_append(out, ")\n");
+  }
+  g_strfreev(lines);
+  return g_string_free(out, FALSE);
+}
+
 void spider_config_save(void) {
-  char *text = spider_settings_dump(1);
-  char *path = config_path();
-  g_file_set_contents(path, text, -1, NULL);
+  if (g_loading_saved) {
+    return;
+  }
+  if (!g_saved_ready) {
+    g_save_pending = 1;
+    return;
+  }
+  g_save_pending = 0;
+  char *text = settings_lua_text();
+  char *path = spider_settings_file_path();
+  GError *error = NULL;
+  if (!g_file_set_contents(path, text, -1, &error)) {
+    spider_message(SPIDER_MSG_ERROR, "cannot save settings to %s: %s", path,
+                   error ? error->message : "?");
+    g_clear_error(&error);
+  }
   g_free(path);
   g_free(text);
+}
+
+int spider_settings_loading(void) {
+  return g_loading_saved;
+}
+
+void spider_settings_begin_load(void) {
+  spider_config_load();
+  g_loading_saved = 1;
+}
+
+int spider_config_apply_saved_line(const char *line) {
+  int parsing = g_parsing_file;
+  g_parsing_file = 1;
+  int ok = spider_config_apply_line(line, SPIDER_LAYER_SAVED);
+  g_parsing_file = parsing;
+  if (!ok) {
+    spider_message(SPIDER_MSG_WARNING, "settings.lua: %s", g_error[0] ? g_error : line);
+  }
+  return ok;
+}
+
+void spider_settings_end_load(int ok) {
+  g_loading_saved = 0;
+  if (!ok) {
+    return;
+  }
+  g_saved_ready = 1;
+  if (g_migrate) {
+    g_migrate = 0;
+    spider_config_save();
+    char *old = config_path();
+    char *backup = g_strdup_printf("%s.old", old);
+    if (g_rename(old, backup) == 0) {
+      spider_message(SPIDER_MSG_INFO,
+                     "moved your settings from config into settings.lua (the old file is kept "
+                     "as config.old)");
+    }
+    g_free(backup);
+    g_free(old);
+  } else if (g_save_pending) {
+    spider_config_save();
+  }
 }
 
 void spider_config_parse_text(const char *text) {
@@ -1022,11 +1234,13 @@ void spider_config_load(void) {
   if (g_file_get_contents(path, &text, NULL, NULL)) {
     spider_config_parse_text(text);
     g_free(text);
+    g_migrate = 1;
   }
   g_free(path);
 }
 
 void spider_config_reload(void) {
+  g_saved_ready = 0;
   spider_settings_clear_layer(SPIDER_LAYER_SAVED);
   spider_bind_clear_layer(SPIDER_LAYER_SAVED);
   spider_rules_clear_layer(SPIDER_LAYER_SAVED);

@@ -6,180 +6,22 @@
 
 #include "lua_internal.h"
 
-typedef struct {
-  char *key;
-  char *line;
-} managed_t;
-
-static GPtrArray *g_managed = NULL;
-static int g_recording = 0;
 static char g_page_uri[4096];
 static guint g_refresh = 0;
 
-static void managed_free(gpointer data) {
-  managed_t *m = data;
-  g_free(m->key);
-  g_free(m->line);
-  g_free(m);
-}
-
-static void ensure_managed(void) {
-  if (!g_managed) {
-    g_managed = g_ptr_array_new_with_free_func(managed_free);
-  }
-}
-
-static char *settings_lua_path(void) {
-  return g_build_filename(g_get_user_config_dir(), "spider", "settings.lua", NULL);
-}
-
-static void lua_quote(GString *out, const char *text) {
-  luakit_t *kit = spider_lua_kit();
-  lua_State *s = kit ? luakit_state(kit) : NULL;
-  if (s) {
-    lua_pushstring(s, text ? text : "");
-    if (luakit_serialize(kit, -1) == LUAKIT_OK) {
-      g_string_append(out, lua_tostring(s, -1));
-      lua_pop(s, 2);
-      return;
-    }
-    lua_pop(s, 1);
-  }
-  char *escaped = g_strescape(text ? text : "", NULL);
-  g_string_append_printf(out, "\"%s\"", escaped);
-  g_free(escaped);
-}
-
-static char *set_line(const char *name, const char *value) {
-  spider_setting_info_t info;
-  GString *line = g_string_new("spider.set(");
-  lua_quote(line, name);
-  g_string_append(line, ", ");
-  int raw = 0;
-  if (spider_setting_info(name, &info)) {
-    if (strcmp(info.type, "bool") == 0) {
-      raw = strcmp(value, "true") == 0 || strcmp(value, "false") == 0;
-    } else if (strcmp(info.type, "int") == 0 || strcmp(info.type, "number") == 0) {
-      char *end = NULL;
-      g_ascii_strtod(value, &end);
-      raw = value[0] && end && !*end;
-    }
-  }
-  if (raw) {
-    g_string_append(line, value);
-  } else {
-    lua_quote(line, value);
-  }
-  g_string_append(line, ")");
-  return g_string_free(line, FALSE);
-}
-
-static char *engine_line(const char *name, const char *url, const char *suggest) {
-  GString *line = g_string_new("spider.search_engine(");
-  lua_quote(line, name);
-  g_string_append(line, ", ");
-  lua_quote(line, url);
-  if (suggest && suggest[0]) {
-    g_string_append(line, ", {suggest = ");
-    lua_quote(line, suggest);
-    g_string_append(line, "}");
-  }
-  g_string_append(line, ")");
-  return g_string_free(line, FALSE);
-}
-
-static void managed_put(const char *key, char *line) {
-  ensure_managed();
-  for (guint i = 0; i < g_managed->len; i++) {
-    managed_t *m = g_ptr_array_index(g_managed, i);
-    if (strcmp(m->key, key) == 0) {
-      g_free(m->line);
-      m->line = line;
-      return;
-    }
-  }
-  managed_t *m = g_new0(managed_t, 1);
-  m->key = g_strdup(key);
-  m->line = line;
-  g_ptr_array_add(g_managed, m);
-}
-
-static void managed_remove(const char *key) {
-  ensure_managed();
-  for (guint i = 0; i < g_managed->len; i++) {
-    managed_t *m = g_ptr_array_index(g_managed, i);
-    if (strcmp(m->key, key) == 0) {
-      g_ptr_array_remove_index(g_managed, i);
-      return;
-    }
-  }
-}
-
-static gint compare_managed(gconstpointer a, gconstpointer b) {
-  const managed_t *x = *(managed_t *const *)a;
-  const managed_t *y = *(managed_t *const *)b;
-  return strcmp(x->key, y->key);
-}
-
-static int write_settings_lua(void) {
-  ensure_managed();
-  g_ptr_array_sort(g_managed, compare_managed);
-  GString *text = g_string_new(
-      "-- Written by spider's settings page (:settings). Changes made there are saved here.\n"
-      "-- This file is loaded before init.lua, so anything init.lua sets wins over it.\n"
-      "-- You can edit it by hand, but the settings page rewrites it.\n\n");
-  for (guint i = 0; i < g_managed->len; i++) {
-    managed_t *m = g_ptr_array_index(g_managed, i);
-    g_string_append_printf(text, "%s\n", m->line);
-  }
-  char *path = settings_lua_path();
-  char *dir = g_path_get_dirname(path);
-  g_mkdir_with_parents(dir, 0700);
-  GError *error = NULL;
-  int ok = g_file_set_contents(path, text->str, -1, &error);
-  if (!ok) {
-    spider_message(SPIDER_MSG_ERROR, "settings: cannot write %s: %s", path,
-                   error ? error->message : "?");
-    g_clear_error(&error);
-  }
-  g_free(dir);
-  g_free(path);
-  g_string_free(text, TRUE);
-  return ok;
-}
-
-int spider_settings_page_recording(void) {
-  return g_recording;
-}
-
-void spider_settings_page_record_set(const char *name, const char *value) {
-  char *key = g_strdup_printf("set:%s", name);
-  if (value) {
-    managed_put(key, set_line(name, value));
-  } else {
-    managed_remove(key);
-  }
-  g_free(key);
-}
-
-void spider_settings_page_record_engine(const char *name, const char *url, const char *suggest) {
-  char *key = g_strdup_printf("~engine:%s", name);
-  if (url) {
-    managed_put(key, engine_line(name, url, suggest));
-  } else {
-    managed_remove(key);
-  }
-  g_free(key);
-}
-
 void spider_settings_page_load(void) {
-  ensure_managed();
-  g_ptr_array_set_size(g_managed, 0);
-  char *path = settings_lua_path();
+  char *path = spider_settings_file_path();
+  spider_settings_begin_load();
+  int ok = 1;
   if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-    g_recording = 1;
-    spider_lua_run_file(path);
-    g_recording = 0;
+    ok = spider_lua_run_file(path);
+  }
+  spider_settings_end_load(ok);
+  if (!ok) {
+    spider_message(SPIDER_MSG_ERROR,
+                   "%s has an error, so spider won't save settings into it until it's fixed "
+                   "(see the message above, then :config-source)",
+                   path);
   }
   g_free(path);
 }
@@ -270,7 +112,7 @@ static char *page_data(void) {
   }
   g_ptr_array_free(themes, TRUE);
   close_array(out);
-  char *path = settings_lua_path();
+  char *path = spider_settings_file_path();
   char *plugins_dir = g_build_filename(g_get_user_config_dir(), "spider", "plugins", NULL);
   char *themes_dir = g_build_filename(g_get_user_config_dir(), "spider", "themes", NULL);
   json_field(out, "file", path);
@@ -287,8 +129,7 @@ static char *page_data(void) {
 }
 
 static const char k_page_style[] =
-    ":root{color-scheme:dark;--bg:#0e0e10;--panel:#16161a;--line:#26262c;--fg:#e4e4e7;"
-    "--dim:#8b8b94;--accent:#9d7cd8;--bad:#e06c75;--ok:#7fbf7f}"
+    ":root{--bad:#e06c75;--ok:#7fbf7f}"
     "*{box-sizing:border-box}"
     "body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}"
     "header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);"
@@ -414,6 +255,9 @@ static char *page_html(void) {
   char *data = page_data();
   GString *html = g_string_new("<!doctype html><html><head><meta charset=\"utf-8\">"
                                "<title>spider settings</title><style>");
+  char *palette = spider_page_palette_css();
+  g_string_append(html, palette);
+  g_free(palette);
   g_string_append(html, k_page_style);
   g_string_append(html, "</style></head><body><header><h1>spider settings</h1><nav>"
                         "<button data-s=\"settings\">Settings</button>"
@@ -435,9 +279,7 @@ static char *page_html(void) {
 
 static const char *write_page(void) {
   char *html = page_html();
-  char *dir = g_build_filename(g_get_user_data_dir(), "spider", "state", NULL);
-  g_mkdir_with_parents(dir, 0700);
-  char *path = g_build_filename(dir, "settings.html", NULL);
+  char *path = spider_state_path("settings.html");
   g_file_set_contents(path, html, -1, NULL);
   if (!g_page_uri[0]) {
     char *uri = g_filename_to_uri(path, NULL, NULL);
@@ -445,7 +287,6 @@ static const char *write_page(void) {
     g_free(uri);
   }
   g_free(path);
-  g_free(dir);
   g_free(html);
   return g_page_uri;
 }
@@ -455,7 +296,7 @@ int spider_settings_page_url_is(const char *url) {
     return 0;
   }
   if (!g_page_uri[0]) {
-    char *path = g_build_filename(g_get_user_data_dir(), "spider", "state", "settings.html", NULL);
+    char *path = spider_state_path("settings.html");
     char *uri = g_filename_to_uri(path, NULL, NULL);
     snprintf(g_page_uri, sizeof(g_page_uri), "%s", uri ? uri : "");
     g_free(uri);
@@ -520,19 +361,13 @@ static void reply(spider_client_t *client, const char *name, int ok, const char 
   g_free(qvalue);
 }
 
-static void forget_saved(const char *name) {
-  spider_setting_set(name, NULL, NULL, SPIDER_LAYER_SAVED);
-  spider_config_save();
-}
-
 static int apply_set(const char *name, const char *value, char *err, size_t errlen) {
-  if (!spider_setting_set(name, NULL, value, SPIDER_LAYER_SESSION)) {
+  if (!spider_setting_set(name, NULL, value, SPIDER_LAYER_SAVED)) {
     snprintf(err, errlen, "%s", spider_settings_error());
     return 0;
   }
-  forget_saved(name);
-  spider_settings_page_record_set(name, spider_setting_get(name, NULL));
-  return write_settings_lua();
+  spider_config_save();
+  return 1;
 }
 
 static void set_plugin_disabled(const char *id, int disabled) {
@@ -579,10 +414,9 @@ int spider_settings_page_message(spider_client_t *client, const char *message) {
       schedule_refresh(400);
     }
   } else if (strcmp(action, "reset") == 0 && f[1]) {
-    spider_setting_set(f[1], NULL, NULL, SPIDER_LAYER_SESSION);
-    forget_saved(f[1]);
-    spider_settings_page_record_set(f[1], NULL);
-    reply(client, f[1], write_settings_lua(), "");
+    spider_setting_set(f[1], NULL, NULL, SPIDER_LAYER_SAVED);
+    spider_config_save();
+    reply(client, f[1], 1, "");
   } else if (strcmp(action, "engine") == 0 && f[1] && f[1][0] && f[2] && f[2][0]) {
     if (!strstr(f[2], "%s")) {
       char *key = g_strdup_printf("engine:%s", f[1]);
@@ -590,17 +424,14 @@ int spider_settings_page_message(spider_client_t *client, const char *message) {
       g_free(key);
     } else {
       const char *suggest = f[3] && f[3][0] ? f[3] : NULL;
-      spider_search_engine_set(f[1], f[2], suggest, SPIDER_LAYER_SESSION);
-      spider_settings_page_record_engine(f[1], f[2], suggest);
-      write_settings_lua();
+      spider_search_engine_set(f[1], f[2], suggest, SPIDER_LAYER_SAVED);
+      spider_config_save();
       schedule_refresh(200);
     }
   } else if (strcmp(action, "engine-remove") == 0 && f[1]) {
     spider_search_engine_set(f[1], NULL, NULL, SPIDER_LAYER_SESSION);
     spider_search_engine_set(f[1], NULL, NULL, SPIDER_LAYER_SAVED);
     spider_config_save();
-    spider_settings_page_record_engine(f[1], NULL, NULL);
-    write_settings_lua();
     schedule_refresh(200);
   } else if ((strcmp(action, "plugin-enable") == 0 || strcmp(action, "plugin-disable") == 0) &&
              f[1]) {

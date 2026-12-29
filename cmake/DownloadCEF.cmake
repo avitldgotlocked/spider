@@ -1,8 +1,10 @@
 # Download and extract a CEF binary distribution (type "minimal" or "" for
-# standard), then optionally strip libcef.so's debug symbols in place.
+# standard) from base_url, then optionally strip libcef.so's debug symbols in place.
+# With sha256 set, the archive must have that SHA-256; without it, the .sha1 file
+# published next to the archive (Spotify's CDN) is fetched and checked instead.
 # Sets CEF_ROOT in the parent scope.
 
-function(DownloadCEF version platform type download_dir strip)
+function(DownloadCEF version platform type download_dir strip base_url sha256)
   if(type)
     set(CEF_DISTRIBUTION "cef_binary_${version}_${platform}_${type}")
   else()
@@ -14,23 +16,27 @@ function(DownloadCEF version platform type download_dir strip)
 
   if(NOT IS_DIRECTORY "${CEF_ROOT}")
     file(MAKE_DIRECTORY "${download_dir}")
-    string(REPLACE "+" "%2B" CEF_DOWNLOAD_URL
-      "https://cef-builds.spotifycdn.com/${CEF_DOWNLOAD_FILENAME}")
+    string(REPLACE "+" "%2B" CEF_DOWNLOAD_URL "${base_url}/${CEF_DOWNLOAD_FILENAME}")
 
     if(NOT EXISTS "${CEF_DOWNLOAD_PATH}")
-      message(STATUS "Downloading ${CEF_DOWNLOAD_PATH}.sha1")
-      file(DOWNLOAD "${CEF_DOWNLOAD_URL}.sha1" "${CEF_DOWNLOAD_PATH}.sha1"
-        STATUS sha_status)
-      list(GET sha_status 0 sha_code)
-      if(NOT sha_code EQUAL 0)
-        message(FATAL_ERROR "Failed to download ${CEF_DOWNLOAD_URL}.sha1")
+      if(sha256)
+        set(expected "SHA256=${sha256}")
+      else()
+        message(STATUS "Downloading ${CEF_DOWNLOAD_PATH}.sha1")
+        file(DOWNLOAD "${CEF_DOWNLOAD_URL}.sha1" "${CEF_DOWNLOAD_PATH}.sha1"
+          STATUS sha_status)
+        list(GET sha_status 0 sha_code)
+        if(NOT sha_code EQUAL 0)
+          message(FATAL_ERROR "Failed to download ${CEF_DOWNLOAD_URL}.sha1")
+        endif()
+        file(READ "${CEF_DOWNLOAD_PATH}.sha1" CEF_SHA1)
+        string(STRIP "${CEF_SHA1}" CEF_SHA1)
+        set(expected "SHA1=${CEF_SHA1}")
       endif()
-      file(READ "${CEF_DOWNLOAD_PATH}.sha1" CEF_SHA1)
-      string(STRIP "${CEF_SHA1}" CEF_SHA1)
 
       message(STATUS "Downloading ${CEF_DOWNLOAD_URL}")
       file(DOWNLOAD "${CEF_DOWNLOAD_URL}" "${CEF_DOWNLOAD_PATH}"
-        EXPECTED_HASH SHA1=${CEF_SHA1}
+        EXPECTED_HASH ${expected}
         SHOW_PROGRESS
         STATUS dl_status)
       list(GET dl_status 0 dl_code)

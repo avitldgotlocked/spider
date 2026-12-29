@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spider VERSION 1.0.2 LANGUAGES C)
+project(spider VERSION 1.0.3 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -8,8 +8,6 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # spider builds for Linux (natively) and for 64-bit Windows (cross-compiled with
 # MinGW-w64 on Linux: cmake -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake).
 # Everything platform-specific below is chosen by WIN32.
-set(CEF_VERSION "158.0.7+g8900448+chromium-158.0.8127.108" CACHE STRING
-  "CEF standard distribution version")
 if(WIN32)
   set(SPIDER_CEF_PLATFORM_DEFAULT "windows64")
 else()
@@ -20,9 +18,37 @@ set(CEF_DISTRIBUTION_TYPE "minimal" CACHE STRING
   "CEF distribution: minimal (Release only, smaller download) or empty for standard")
 option(SPIDER_STRIP_CEF "Strip libcef.so's debug symbols (about 1 GB) after download (Linux)" ON)
 
+# Which CEF build spider uses:
+#   magnetite  Magnetite's build of CEF (https://github.com/magnetite-browser/magnetite-cef):
+#              official CEF plus the H.264, AAC and HEVC decoders that official builds leave
+#              out. Each archive's SHA-256 is pinned here.
+#   official   the official CEF build from Spotify's CDN (no H.264/AAC/HEVC), checked
+#              against the .sha1 published next to it.
+# Switching is a reconfigure (cmake -B build -DSPIDER_CEF=official); both builds unpack
+# into their own folder under third_party/.
+set(SPIDER_CEF "magnetite" CACHE STRING "CEF build: magnetite (with H.264/AAC/HEVC) or official")
+set_property(CACHE SPIDER_CEF PROPERTY STRINGS magnetite official)
+if(SPIDER_CEF STREQUAL "magnetite")
+  set(CEF_VERSION "160.1.0+g2ac1e63+chromium-160.0.8195.82")
+  set(CEF_DOWNLOAD_BASE "https://github.com/magnetite-browser/magnetite-cef/releases/download/160.1.0-5")
+  set(CEF_SHA256_linux64 "ec1e82539fb383c1a269eb270328aaea6b9f1ca79b286c0b18b1b553677a7897")
+  set(CEF_SHA256_linuxarm64 "99218255985e1fdb72981f6eb01a9a3a201ee05b65fba7399dcd1340769a4689")
+  set(CEF_SHA256_windows64 "54db35b7f2a7e3d4d8b81305586fe2abe86f5200e9e903e8872afe72d2bce222")
+  set(CEF_SHA256 "${CEF_SHA256_${CEF_PLATFORM}}")
+  if(NOT CEF_SHA256)
+    message(FATAL_ERROR "No pinned SHA-256 for Magnetite CEF on ${CEF_PLATFORM}")
+  endif()
+elseif(SPIDER_CEF STREQUAL "official")
+  set(CEF_VERSION "158.0.7+g8900448+chromium-158.0.8127.108")
+  set(CEF_DOWNLOAD_BASE "https://cef-builds.spotifycdn.com")
+  set(CEF_SHA256 "")
+else()
+  message(FATAL_ERROR "SPIDER_CEF must be magnetite or official, not ${SPIDER_CEF}")
+endif()
+
 include(cmake/DownloadCEF.cmake)
 DownloadCEF("${CEF_VERSION}" "${CEF_PLATFORM}" "${CEF_DISTRIBUTION_TYPE}"
-  "${CMAKE_SOURCE_DIR}/third_party" ${SPIDER_STRIP_CEF})
+  "${CMAKE_SOURCE_DIR}/third_party" ${SPIDER_STRIP_CEF} "${CEF_DOWNLOAD_BASE}" "${CEF_SHA256}")
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
@@ -56,6 +82,13 @@ set(SPIDER_SOURCES
   src/tabs.c
   src/handlers.c
   src/actions.c
+  src/bookmarks.c
+  src/downloads.c
+  src/logins.c
+  src/import.c
+  src/update.c
+  src/redirect.c
+  src/pagestate.c
   src/state.c
   src/adblock.c
   src/bind.c
@@ -106,6 +139,7 @@ else()
   add_executable(spider ${SPIDER_SOURCES})
 endif()
 target_compile_definitions(spider PRIVATE SPIDER_VERSION_STRING="${PROJECT_VERSION}")
+target_compile_definitions(spider PRIVATE SPIDER_DONATE_URL="https://ko-fi.com/avitldvd")
 target_compile_options(spider PRIVATE -Wall -Wextra -Wno-missing-field-initializers -Wno-format-truncation)
 
 target_include_directories(spider PRIVATE
@@ -140,6 +174,26 @@ else()
     INSTALL_RPATH "\$ORIGIN"
     SKIP_BUILD_RPATH OFF)
 endif()
+
+# Magnetite's CEF build adds Chromium patches under the EUPL-1.2: ship its licence, the
+# list of patches in this build and where their source is.
+function(spider_install_magnetite_notices)
+  if(NOT SPIDER_CEF STREQUAL "magnetite")
+    return()
+  endif()
+  install(FILES "${CMAKE_SOURCE_DIR}/data/Magnetite-LICENSE.txt" DESTINATION "licenses")
+  if(EXISTS "${CEF_ROOT}/Release/magnetite-patches.txt")
+    install(FILES "${CEF_ROOT}/Release/magnetite-patches.txt" DESTINATION "licenses"
+            RENAME "Magnetite-patches.txt")
+  endif()
+  file(WRITE "${CMAKE_BINARY_DIR}/Magnetite-NOTICE.txt"
+    "spider uses Magnetite's build of CEF ${CEF_VERSION}: official CEF with the H.264,\n"
+    "AAC and HEVC decoders enabled and the Chromium patches listed in Magnetite-patches.txt.\n"
+    "CEF is under the BSD licence (CEF-LICENSE.txt), Chromium and the code it includes\n"
+    "under the licences in CEF-CREDITS.html, and Magnetite's changes under the EUPL-1.2\n"
+    "(Magnetite-LICENSE.txt). Source: https://github.com/magnetite-browser/magnetite-cef\n")
+  install(FILES "${CMAKE_BINARY_DIR}/Magnetite-NOTICE.txt" DESTINATION "licenses")
+endfunction()
 
 if(WIN32)
   set(SPIDER_RUNTIME_FILES
@@ -216,12 +270,19 @@ add_custom_command(TARGET spider POST_BUILD
   COMMENT "Staging CEF runtime next to spider"
 )
 
+# Copy the CEF runtime next to the binary. A file the current CEF doesn't ship (the
+# Windows builds swap v8_context_snapshot.bin for snapshot_blob.bin between versions) is
+# removed, so a leftover from another CEF version can't be loaded by this libcef.
 foreach(runtime_file IN LISTS SPIDER_RUNTIME_FILES)
   if(EXISTS "${CEF_ROOT}/Release/${runtime_file}")
     add_custom_command(TARGET spider POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CEF_ROOT}/Release/${runtime_file}"
         "$<TARGET_FILE_DIR:spider>/${runtime_file}"
+    )
+  elseif(NOT EXISTS "${CEF_ROOT}/Resources/${runtime_file}")
+    add_custom_command(TARGET spider POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:spider>/${runtime_file}"
     )
   endif()
 endforeach()
@@ -317,6 +378,7 @@ if(WIN32)
       install(FILES "${CEF_ROOT}/${notice}" DESTINATION "licenses" RENAME "CEF-${notice}")
     endif()
   endforeach()
+  spider_install_magnetite_notices()
   if(EXISTS "${CMAKE_SOURCE_DIR}/LICENSE")
     install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" DESTINATION "licenses")
   endif()
@@ -360,6 +422,7 @@ foreach(notice LICENSE.txt CREDITS.html)
     install(FILES "${CEF_ROOT}/${notice}" DESTINATION "licenses" RENAME "CEF-${notice}")
   endif()
 endforeach()
+spider_install_magnetite_notices()
 if(EXISTS "${CMAKE_SOURCE_DIR}/LICENSE")
   install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" DESTINATION "licenses")
 endif()

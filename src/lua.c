@@ -299,6 +299,12 @@ static int tab_private(lua_State *s) {
   return 1;
 }
 
+static int tab_asleep(lua_State *s) {
+  spider_client_t *c = spider_lua_check_tab(s, 1);
+  lua_pushboolean(s, c->asleep);
+  return 1;
+}
+
 static int tab_open(lua_State *s) {
   spider_client_t *c = spider_lua_check_tab(s, 1);
   spider_open_url(c, luaL_checkstring(s, 2));
@@ -346,6 +352,7 @@ static const luaL_Reg k_tab_methods[] = {
     {"url", tab_url},         {"title", tab_title},   {"index", tab_index},
     {"id", tab_id},           {"valid", tab_valid},   {"loading", tab_loading},
     {"private", tab_private}, {"open", tab_open},     {"close", tab_close},
+    {"asleep", tab_asleep},
     {"select", tab_select},   {"js", tab_js},         {"cmd", tab_cmd},
     {NULL, NULL}};
 
@@ -489,16 +496,35 @@ static int l_set(lua_State *s) {
   const char *value = value_string(s, 2, buf, sizeof(buf));
   const char *host = spider_lua_opt_string(s, 3, "host");
   int save = spider_lua_opt_bool(s, 3, "save");
+  if (spider_settings_loading()) {
+    if (value) {
+      char *line = host ? g_strdup_printf("%s %s %s", name, host, value)
+                        : g_strdup_printf("%s %s", name, value);
+      spider_config_apply_saved_line(line);
+      g_free(line);
+    }
+    return 0;
+  }
   spider_layer_t layer = save ? SPIDER_LAYER_SAVED : SPIDER_LAYER_SESSION;
   if (!spider_setting_set(name, host, value, layer)) {
     return luaL_error(s, "%s", spider_settings_error());
   }
-  if (spider_settings_page_recording() && !host && !save) {
-    spider_settings_page_record_set(name, value);
-  }
   if (save) {
     spider_config_save();
   }
+  return 0;
+}
+
+static int l_config_line(lua_State *s) {
+  const char *line = luaL_checkstring(s, 1);
+  if (spider_settings_loading()) {
+    spider_config_apply_saved_line(line);
+    return 0;
+  }
+  if (!spider_config_apply_line(line, SPIDER_LAYER_SAVED)) {
+    return luaL_error(s, "%s", spider_settings_error());
+  }
+  spider_config_save();
   return 0;
 }
 
@@ -711,6 +737,64 @@ static int theme_meta_key(const char *key) {
          strcmp(key, "description") == 0 || strcmp(key, "base") == 0;
 }
 
+static int theme_may_set(const char *name) {
+  static const char *const prefixes[] = {"tabs.", "statusbar.", "fonts.", "panel.", "hints.",
+                                         "start.", "colors.", NULL};
+  static const char *const behaviour[] = {"tabs.sleep", "tabs.sleep-after", "tabs.open-next",
+                                          "hints.chars", "start.sections", NULL};
+  for (int i = 0; behaviour[i]; i++) {
+    if (strcmp(name, behaviour[i]) == 0) {
+      return 0;
+    }
+  }
+  if (strcmp(name, "ui.scale") == 0 || strcmp(name, "color-scheme") == 0) {
+    return 1;
+  }
+  for (int i = 0; prefixes[i]; i++) {
+    if (g_str_has_prefix(name, prefixes[i])) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int theme_walk_settings(lua_State *s, int idx, const char *prefix, spider_layer_t layer,
+                               GString *errors) {
+  int failed = 0;
+  idx = lua_absindex(s, idx);
+  lua_pushnil(s);
+  while (lua_next(s, idx)) {
+    if (lua_type(s, -2) != LUA_TSTRING) {
+      lua_pop(s, 1);
+      continue;
+    }
+    char name[256];
+    snprintf(name, sizeof(name), "%s%s%s", prefix, prefix[0] ? "." : "", lua_tostring(s, -2));
+    if (lua_type(s, -1) == LUA_TTABLE) {
+      failed += theme_walk_settings(s, -1, name, layer, errors);
+    } else {
+      char buf[64];
+      const char *value = spider_lua_scalar(s, -1, buf, sizeof(buf));
+      const char *problem = NULL;
+      if (!theme_may_set(name)) {
+        problem = "themes can only change how spider looks";
+      } else if (!value) {
+        problem = "expected a string, number or boolean";
+      } else if (!spider_setting_set(name, NULL, value, layer)) {
+        problem = spider_settings_error();
+      }
+      if (problem) {
+        if (errors && !failed) {
+          g_string_append_printf(errors, "settings.%s: %s", name, problem);
+        }
+        failed++;
+      }
+    }
+    lua_pop(s, 1);
+  }
+  return failed;
+}
+
 int spider_lua_theme_walk(lua_State *s, int idx, const char *prefix, spider_layer_t layer,
                           int skip_meta, GString *errors) {
   int failed = 0;
@@ -724,6 +808,11 @@ int spider_lua_theme_walk(lua_State *s, int idx, const char *prefix, spider_laye
     const char *key = lua_tostring(s, -2);
     char path[256];
     if (!prefix[0] && skip_meta && theme_meta_key(key)) {
+      lua_pop(s, 1);
+      continue;
+    }
+    if (!prefix[0] && strcmp(key, "settings") == 0 && lua_type(s, -1) == LUA_TTABLE) {
+      failed += theme_walk_settings(s, -1, "", layer, errors);
       lua_pop(s, 1);
       continue;
     }
@@ -824,6 +913,7 @@ static const luaL_Reg k_spider[] = {
     {"set", l_set},
     {"get", l_get},
     {"keyword", l_keyword},
+    {"config_line", l_config_line},
     {"on", luakit_lua_event_on},
     {"off", luakit_lua_event_off},
     {"events", luakit_lua_event_list},
